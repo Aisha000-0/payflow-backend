@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test, describe, before, after } from "node:test";
 import type { Server } from "node:http";
-import type { Express } from "express";
+import express, { type Express } from "express";
 import { openDatabase } from "../src/lib/db.ts";
-import { createApp } from "../src/app.ts";
+import { createApp, errorHandler } from "../src/app.ts";
+import { mandatesRouter } from "../src/routes/mandates.ts";
+import type { Storage } from "../src/lib/store/types.ts";
 import { Indexer } from "../src/indexer.ts";
 import type { Config, NetworkConfig } from "../src/config.ts";
 import type { DecodedEvent } from "../src/lib/stellar.ts";
@@ -129,5 +131,74 @@ describe("POST /api/mandates/batch", () => {
     const { status, body } = await post("/api/testnet/mandates/batch", { ids: ["1"] });
     assert.equal(status, 200);
     assert.equal((body as unknown as BatchMandatesResponse).mandates["1"]?.id, 1);
+  });
+
+  test("looks up a single mandate", async () => {
+    const { status, body } = await post("/api/mandates/batch", { ids: ["1"] });
+    assert.equal(status, 200);
+    const result = body as unknown as BatchMandatesResponse;
+    assert.deepEqual(Object.keys(result.mandates), ["1"]);
+    assert.equal(result.mandates["1"]?.id, 1);
+    assert.deepEqual(result.errors, {});
+  });
+
+  test("rejects malformed JSON with 400 invalid_request", async () => {
+    const res = await fetch(base + "/api/mandates/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{",
+    });
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as { error: { code: string } };
+    assert.equal(body.error.code, "invalid_request");
+  });
+
+  test("is a public read endpoint and needs no credentials", async () => {
+    const res = await fetch(base + "/api/mandates/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer not-a-real-token" },
+      body: JSON.stringify({ ids: ["1"] }),
+    });
+    assert.equal(res.status, 200);
+  });
+
+  test("a database failure is answered with 500 internal_error", async () => {
+    const failing: Storage = {
+      dialect: "sqlite",
+      all: async () => {
+        throw new Error("db unavailable");
+      },
+      get: async () => {
+        throw new Error("db unavailable");
+      },
+      run: async () => {
+        throw new Error("db unavailable");
+      },
+      transaction: async () => {
+        throw new Error("db unavailable");
+      },
+      close: async () => {},
+    };
+    const failApp = express();
+    failApp.use(express.json());
+    failApp.use("/api", mandatesRouter(failing, {} as never));
+    failApp.use(errorHandler);
+    const srv = await new Promise<Server>((resolve) => {
+      const s = failApp.listen(0, () => resolve(s));
+    });
+    try {
+      const addr = srv.address();
+      const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/api/mandates/batch`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ids: ["1"] }),
+      });
+      assert.equal(res.status, 500);
+      const body = (await res.json()) as { error: { code: string } };
+      assert.equal(body.error.code, "internal_error");
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

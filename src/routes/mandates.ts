@@ -1,5 +1,4 @@
 import { Router } from "express";
-import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Storage } from "../lib/store/types.ts";
 import {
@@ -182,8 +181,8 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       return;
     }
     const ids = [...new Set(parsed.data.ids)];
-    const rows = getMandatesByIds(db, ids);
-    const planTokens = planTokensByIds(db, rows.map((row) => row.plan_id));
+    const rows = await getMandatesByIds(db, ids);
+    const planTokens = await planTokensByIds(db, rows.map((row) => row.plan_id));
     const enriched = await Promise.all(
       rows.map(async (row) => ({
         ...row,
@@ -207,7 +206,6 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     res.json(body);
   });
 
-  r.get("/mandates/:id", async (req, res) => {
   r.get("/mandates/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;

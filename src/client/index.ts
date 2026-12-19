@@ -228,6 +228,8 @@ export class PayflowClient {
       throw new PayflowApiError(res.status, body);
     }
     return body as T;
+  }
+
   private put<T>(path: string, body: unknown): Promise<T> {
     return this.request<T>(new URL(this.baseUrl + path), {
       method: "PUT",

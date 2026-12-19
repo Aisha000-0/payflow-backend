@@ -391,15 +391,14 @@ function publicMandate(row: MandateRow): MandateRow {
  * Look up a set of mandates by on-chain id in one query. Unknown ids are
  * absent from the result; the caller maps them to per-id errors.
  */
-export function getMandatesByIds(db: DatabaseSync, ids: number[]): MandateRow[] {
+export async function getMandatesByIds(db: Storage, ids: number[]): Promise<MandateRow[]> {
   const unique = [...new Set(ids)];
   if (unique.length === 0) return [];
-  return db
-    // The interpolation is `?` placeholders only, one per numeric id;
-    // the ids themselves are bound parameters, never interpolated.
-    // eslint-disable-next-line no-restricted-syntax
-    .prepare(`SELECT * FROM mandates WHERE id IN (${unique.map(() => "?").join(",")})`)
-    .all(...(unique as never[])) as unknown as MandateRow[];
+  const rows = await db.all<MandateRow>(
+    `SELECT * FROM mandates WHERE id IN (${unique.map(() => "?").join(",")})`,
+    unique,
+  );
+  return rows.map(publicMandate);
 }
 
 /** Look up a single mandate by on-chain id. */
