@@ -11,7 +11,11 @@
     "lastError": null,
     "mismatchedEvents": 0,
     "reconciliations": 0,
-    "corrections": 0
+    "corrections": 0,
+    "eventsLedger": 0,
+    "eventsLag": 0,
+    "rawEventRetentionDays": null,
+    "lastPrunedAt": null
   },
   "rpc": null,
   "contracts": {
@@ -19,6 +23,7 @@
     "vault": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
     "subscription": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
   },
+  "keeper": null,
   "networks": {
     "testnet": {
       "status": "ok",
@@ -33,14 +38,19 @@
         "lastError": null,
         "mismatchedEvents": 0,
         "reconciliations": 0,
-        "corrections": 0
+        "corrections": 0,
+        "eventsLedger": 0,
+        "eventsLag": 0,
+        "rawEventRetentionDays": null,
+        "lastPrunedAt": null
       },
       "rpc": null,
       "contracts": {
         "planRegistry": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
         "vault": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
         "subscription": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
-      }
+      },
+      "keeper": null
     }
   }
 }

@@ -22,6 +22,8 @@ const config = {
   NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   // A throwaway testnet key; the fake RPC never submits anything.
   KEEPER_SECRET: "SBK2VIYYSVG76E7VC3QHYARNFLY2EAQXDHRC7BMXBBGIFG74ARPRMNQM",
+  // Exact retry times; the jitter has its own tests in keeper.test.ts.
+  KEEPER_BACKOFF_JITTER: 0,
 } as unknown as Config;
 
 /** The indexer reads the network it was constructed with. */
@@ -152,7 +154,7 @@ describe("indexer sync", () => {
       calls: [],
     };
     const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 100 }));
-    ix.apply({
+    await ix.apply({
       name: "subscribed",
       contractId: CONTRACT,
       ledger: 99,
@@ -173,6 +175,28 @@ describe("indexer sync", () => {
     assert.equal(result.applied, 1);
     assert.deepEqual(received, ["charged"]);
     assert.equal(result.cursor, 101);
+    db.close();
+  });
+
+  test("a failed ledger window rolls back projections, cursor, and notifications", async () => {
+    const db = openDatabase(":memory:");
+    db.exec(`CREATE TRIGGER fail_second_plan BEFORE INSERT ON plans
+      WHEN NEW.id = 2 BEGIN SELECT RAISE(ABORT, 'projection failure'); END`);
+    const chain: FakeChain = {
+      latest: 102,
+      oldest: 100,
+      events: [rawEvent(100, 1), rawEvent(101, 2)],
+      calls: [],
+    };
+    const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 100 }));
+    const received: string[] = [];
+    ix.events.on("applied", (event: { name: string }) => received.push(event.name));
+
+    await assert.rejects(ix.tick(), /projection failure/);
+
+    assert.deepEqual(plans(db), []);
+    assert.equal(readCursor(db, 0), 0);
+    assert.deepEqual(received, []);
     db.close();
   });
 
@@ -323,6 +347,42 @@ describe("indexer sync", () => {
     assert.ok(tracker.maxInFlight() > 1, "windows were fetched concurrently");
   });
 
+  test("stages each RPC page before requesting the next page", async () => {
+    const db = openDatabase(":memory:");
+    const chain: FakeChain = {
+      latest: 101,
+      oldest: 1,
+      events: Array.from({ length: 401 }, (_, index) => rawEvent(100, index + 1)),
+      calls: [],
+    };
+    const base = fakeRpc(chain, 200);
+    let failOnce = true;
+    let retainedBeforeSecondPage = 0;
+    const rpc = {
+      ...base,
+      getEvents: async (req: Record<string, unknown>) => {
+        if (req.cursor === "200" && failOnce) {
+          retainedBeforeSecondPage = (db.prepare("SELECT COUNT(*) AS n FROM events").get() as { n: number }).n;
+          failOnce = false;
+          throw new Error("rpc unavailable");
+        }
+        return base.getEvents(req as never);
+      },
+    } as unknown as IndexerRpc;
+    const ix = new Indexer(db, rpc, net({ startLedger: 100 }));
+
+    await assert.rejects(() => ix.tick(), /rpc unavailable/);
+    assert.equal(retainedBeforeSecondPage, 200, "the first bounded page is durable before continuing");
+    assert.equal(readCursor(db, 0), 0, "a partial window does not advance the cursor");
+    assert.deepEqual(plans(db), [], "staged events are not projected until the window is complete");
+
+    const result = await ix.tick();
+    assert.equal(result.applied, 401);
+    assert.equal(result.cursor, 101);
+    assert.deepEqual(plans(db), Array.from({ length: 401 }, (_, index) => index + 1));
+    db.close();
+  });
+
   test("a failed window keeps the cursor at the last applied window", async () => {
     const db = openDatabase(":memory:");
     const chain: FakeChain = {
@@ -403,6 +463,122 @@ describe("indexer sync", () => {
     assert.equal(r.cursor, 1_100);
     assert.equal(ix.status.lastLedgerCloseTime, nowSec - 15);
     assert.ok(ix.status.freshnessSeconds != null && ix.status.freshnessSeconds >= 15);
+  });
+});
+
+describe("indexer progress log", () => {
+  /** Run `work` with `logger.info` captured; returns the `indexer progress` lines' fields. */
+  async function progressLines(work: () => Promise<unknown>): Promise<Record<string, unknown>[]> {
+    const lines: Record<string, unknown>[] = [];
+    mock.method(logger, "info", (...args: unknown[]): void => {
+      if (args[1] === "indexer progress") lines.push(args[0] as Record<string, unknown>);
+    });
+    try {
+      await work();
+    } finally {
+      mock.restoreAll();
+    }
+    return lines;
+  }
+
+  test("logs one structured line each time the cursor moves N ledgers", async () => {
+    const db = openDatabase(":memory:");
+    const chain: FakeChain = {
+      latest: 25_000,
+      oldest: 1,
+      events: [rawEvent(10, 1), rawEvent(9_000, 2), rawEvent(17_000, 3)],
+      calls: [],
+    };
+    const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 10, progressLedgers: 16_000 }));
+
+    // Passes cover [10, 8010), [8010, 16010), [16010, 24010), [24010, 25000):
+    // the second reaches 16,000 ledgers, the last two together do not.
+    const lines = await progressLines(() => ix.catchUp());
+
+    assert.equal(lines.length, 1, "one line per 16,000 ledgers, not one per pass");
+    const line = lines[0]!;
+    assert.equal(line.network, "testnet");
+    assert.equal(line.cursor, 16_010);
+    assert.equal(line.latest, 25_000);
+    assert.equal(line.behind, 8_990);
+    assert.equal(line.ledgers, 16_000);
+    assert.equal(line.events, 2);
+    assert.equal(line.mismatched, 0);
+    assert.equal(typeof line.ledgersPerSecond, "number");
+    db.close();
+  });
+
+  test("the next interval starts where the last line left off", async () => {
+    const db = openDatabase(":memory:");
+    const chain: FakeChain = { latest: 40_010, oldest: 1, events: [rawEvent(20_000, 1)], calls: [] };
+    const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 10, progressLedgers: 8_000 }));
+
+    const lines = await progressLines(() => ix.catchUp());
+
+    assert.deepEqual(
+      lines.map((line) => [line.cursor, line.ledgers, line.events]),
+      [
+        [8_010, 8_000, 0],
+        [16_010, 8_000, 0],
+        [24_010, 8_000, 1],
+        [32_010, 8_000, 0],
+        [40_010, 8_000, 0],
+      ],
+    );
+    db.close();
+  });
+
+  test("a caught-up indexer advancing a few ledgers per pass stays quiet", async () => {
+    const db = openDatabase(":memory:");
+    const chain: FakeChain = { latest: 1_005, oldest: 1, events: [], calls: [] };
+    const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 1_000, progressLedgers: 100 }));
+
+    const lines = await progressLines(async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await ix.tick();
+        chain.latest += 5;
+      }
+    });
+
+    // Fifty ledgers in ten passes: below the 100-ledger cadence.
+    assert.deepEqual(lines, []);
+    db.close();
+  });
+
+  test("0 turns the progress log off", async () => {
+    const db = openDatabase(":memory:");
+    const chain: FakeChain = { latest: 30_000, oldest: 1, events: [], calls: [] };
+    const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 10, progressLedgers: 0 }));
+
+    assert.deepEqual(await progressLines(() => ix.catchUp()), []);
+    db.close();
+  });
+
+  test("windows applied before a failed fetch still count toward progress", async () => {
+    const db = openDatabase(":memory:");
+    const chain: FakeChain = { latest: 25_000, oldest: 1, events: [rawEvent(10, 1)], calls: [] };
+    const base = fakeRpc(chain);
+    const flaky = {
+      ...base,
+      getEvents: async (req: Record<string, unknown>) => {
+        if (req.startLedger === 8_010) throw new Error("rpc unavailable");
+        return base.getEvents(req as never);
+      },
+    } as unknown as IndexerRpc;
+    const ix = new Indexer(db, flaky, {
+      ...config,
+      INDEXER_START_LEDGER: 10,
+      INDEXER_FETCH_CONCURRENCY: 3,
+      INDEXER_PROGRESS_LEDGERS: 8_000,
+    });
+
+    const lines = await progressLines(() => assert.rejects(() => ix.tick(), /rpc unavailable/));
+
+    assert.deepEqual(
+      lines.map((line) => [line.cursor, line.ledgers, line.events]),
+      [[8_010, 8_000, 1]],
+    );
+    db.close();
   });
 });
 

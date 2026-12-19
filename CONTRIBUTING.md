@@ -11,6 +11,9 @@ npm test
 Node 22.5+ is required — the service uses the built-in `node:sqlite` module and
 native TypeScript execution.
 
+A dev container is checked in for GitHub Codespaces and VS Code: it uses
+Node 22, runs `npm ci`, and installs the Stellar CLI when it is created, so no
+host setup is needed. Open the repository in a Codespace and run `npm test`.
 The same service runs in a container, with the projection on a named volume:
 
 ```bash
@@ -18,11 +21,34 @@ cp .env.example .env
 docker compose up
 ```
 
+## Running the full local stack
+
+A single command brings up the full local stack for contributors — the REST
+API, the indexer and the settlement keeper, all in one process:
+
+```bash
+npm run dev
+```
+
+`npm run dev` runs `src/index.ts` with `RUN_API`, `RUN_INDEXER` and
+`RUN_KEEPER` all enabled by default, so the API serves on `:8080` while the
+indexer catches up with the testnet contracts and the keeper settles due
+mandates. `cp .env.example .env` is all the configuration it needs; leave
+`KEEPER_ENABLED=false` (the default) to run without settlement.
+
+The same stack runs in a container:
+
+```bash
+cp .env.example .env
+docker compose up         # builds the image and serves the API on :8080
+```
+
 ## What CI enforces
 
 | Job | Command |
 |---|---|
 | `lint` | `npm run lint` |
+| `prometheus rules` | `promtool check rules deploy/prometheus/alerts.yml` (in the official Prometheus image) |
 | `typecheck` | `npm run typecheck` (the sources and the tests) |
 | `test` | `npm test` |
 | `coverage` | `npm run test:coverage` (the tests, with a coverage threshold) |
@@ -71,6 +97,12 @@ opens weekly updates for npm packages and GitHub Actions.
   them on build, and Node needs them at runtime.
 - **Money is never a JS number.** i128 values arrive as `bigint` and are stored
   as `TEXT`. Use the `big()` helper. A float here is a bug.
+- **Database migrations are forward-only.** Startup migrations may add columns
+  and indexes, but must preserve existing columns and rows. A change that
+  needs data removal or transformation needs a separately planned migration
+  and rollout, with compatibility retained until existing deployments have
+  crossed it. Cover upgrades from a legacy schema and repeated application in
+  `test/db.test.ts`.
 - **Every indexer write must be idempotent.** Re-indexing a ledger range twice
   must not change the result. Add a replay test for any new event.
 - **Structured logging only.** `logger.info({ field }, "message")` — never

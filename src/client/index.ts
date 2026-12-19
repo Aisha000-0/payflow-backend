@@ -14,6 +14,8 @@
  */
 import type {
   BatchMandatesResponse,
+  AuthTokenResponse,
+  ChargeAttemptPage,
   ChargePage,
   ChurnBucketSize,
   DuePage,
@@ -23,17 +25,25 @@ import type {
   MandatePage,
   MandateRow,
   MerchantChurnResponse,
+  MerchantNotificationPreferences,
   MerchantRevenueResponse,
   MerchantSubscribersResponse,
   MerchantSummary,
+  NotificationEvent,
   PlanPage,
   PlanRow,
   PlanStatsResponse,
   ProtocolResponse,
   StatsResponse,
   SubscriberSummary,
+  UpcomingChargesResponse,
   VaultBalancePage,
   VaultEventPage,
+  WebhookDeliveriesResponse,
+  WebhookListResponse,
+  WebhookRegistration,
+  WebhookRotation,
+  WebhookTestResult,
 } from "../routes/types.ts";
 
 // Types shared with the backend, not copied: one declaration in
@@ -42,6 +52,11 @@ export type {
   ApiErrorResponse,
   BatchMandateError,
   BatchMandatesResponse,
+  AuthTokenResponse,
+  ApiKeyCreateResponse,
+  ApiKeyListResponse,
+  ChargeAttemptPage,
+  ChargeAttemptRow,
   ChargePage,
   ChargeRow,
   ChurnBucket,
@@ -55,11 +70,14 @@ export type {
   KeeperPassSummary,
   MandatePage,
   MandateRow,
+  MerchantApiKey,
   MerchantChurnResponse,
+  MerchantNotificationPreferences,
   MerchantRevenueResponse,
   MerchantSubscriber,
   MerchantSubscribersResponse,
   MerchantSummary,
+  NotificationEvent,
   PlanPage,
   PlanRow,
   PlanStatsResponse,
@@ -78,13 +96,31 @@ export type {
   VaultBalancePage,
   VaultEventPage,
   VaultEventRow,
+  WebhookDeliveriesResponse,
+  WebhookListResponse,
+  WebhookRegistration,
+  WebhookRotation,
+  WebhookTestResult,
 } from "../routes/types.ts";
+
+/**
+ * The canonical, versioned API root. The service also answers the same routes
+ * under `/api`, but a client built against this version names the version it
+ * expects so a later breaking change cannot silently reach it.
+ */
+const API_PATH = "/api/v1";
 
 export interface PlansQuery {
   merchant?: string;
+  /** Only plans with this active status: `true` for open plans, `false` for deactivated ones. */
+  active?: boolean;
+  /** Only plans for this token: `native` or a contract address. */
+  token?: string;
   /** Opaque cursor from a previous page; fetch the page after it. */
   cursor?: string;
   limit?: number;
+  /** Rank plans by their maintained active subscriber count. */
+  sort?: "subscribers";
 }
 
 export interface MandatesQuery {
@@ -100,6 +136,20 @@ export interface MandatesQuery {
 
 export interface PageQuery {
   limit?: number;
+}
+
+export interface ChargesQuery extends PageQuery {
+  /** Start of the range, inclusive: unix seconds or an ISO 8601 date. */
+  from?: number | string;
+  /** End of the range, inclusive: unix seconds or an ISO 8601 date. */
+  to?: number | string;
+}
+
+export interface NotificationPreferencesProof {
+  /** Unix seconds, within ten minutes of the API's clock. */
+  timestamp: number;
+  /** Base64 ed25519 signature of the endpoint's documented message. */
+  signature: string;
 }
 
 export interface PayflowClientOptions {
@@ -139,7 +189,11 @@ export class PayflowClient {
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
-    const res = await this.fetchImpl(url.toString());
+    return this.request<T>(url);
+  }
+
+  private async request<T>(url: URL, init?: RequestInit): Promise<T> {
+    const res = await this.fetchImpl(url.toString(), init);
     const text = await res.text();
     let body: unknown = null;
     if (text) {
@@ -174,6 +228,12 @@ export class PayflowClient {
       throw new PayflowApiError(res.status, body);
     }
     return body as T;
+  private put<T>(path: string, body: unknown): Promise<T> {
+    return this.request<T>(new URL(this.baseUrl + path), {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
   }
 
   health(): Promise<HealthResponse> {
@@ -181,19 +241,19 @@ export class PayflowClient {
   }
 
   plans(query: PlansQuery = {}): Promise<PlanPage> {
-    return this.get<PlanPage>("/api/plans", query);
+    return this.get<PlanPage>(`${API_PATH}/plans`, query);
   }
 
   plan(id: number): Promise<PlanRow> {
-    return this.get<PlanRow>(`/api/plans/${id}`);
+    return this.get<PlanRow>(`${API_PATH}/plans/${id}`);
   }
 
   planStats(id: number): Promise<PlanStatsResponse> {
-    return this.get<PlanStatsResponse>(`/api/plans/${id}/stats`);
+    return this.get<PlanStatsResponse>(`${API_PATH}/plans/${id}/stats`);
   }
 
   mandates(query: MandatesQuery = {}): Promise<MandatePage> {
-    return this.get<MandatePage>("/api/mandates", query);
+    return this.get<MandatePage>(`${API_PATH}/mandates`, query);
   }
 
   /** Look up up to 50 mandates in one request; missing ids carry a per-id error. */
@@ -202,31 +262,67 @@ export class PayflowClient {
   }
 
   mandate(id: number): Promise<MandateRow> {
-    return this.get<MandateRow>(`/api/mandates/${id}`);
+    return this.get<MandateRow>(`${API_PATH}/mandates/${id}`);
   }
 
-  charges(mandateId: number, query: PageQuery = {}): Promise<ChargePage> {
-    return this.get<ChargePage>(`/api/mandates/${mandateId}/charges`, query);
+  charges(mandateId: number, query: ChargesQuery = {}): Promise<ChargePage> {
+    return this.get<ChargePage>(`${API_PATH}/mandates/${mandateId}/charges`, query);
+  }
+
+  /**
+   * The keeper's attempts to charge a mandate over the last 90 days, newest
+   * first: how each one ended (`settled`, `failed`, or `skipped` when the
+   * vault could not cover it), its error code, transaction hash, shortfall
+   * and the backoff that followed.
+   */
+  chargeAttempts(mandateId: number, query: PageQuery = {}): Promise<ChargeAttemptPage> {
+    return this.get<ChargeAttemptPage>(`${API_PATH}/mandates/${mandateId}/attempts`, query);
   }
 
   due(query: PageQuery = {}): Promise<DuePage> {
-    return this.get<DuePage>("/api/due", query);
+    return this.get<DuePage>(`${API_PATH}/due`, query);
   }
 
   merchantSummary(address: string): Promise<MerchantSummary> {
-    return this.get<MerchantSummary>(`/api/merchants/${encodeURIComponent(address)}/summary`);
+    return this.get<MerchantSummary>(`${API_PATH}/merchants/${encodeURIComponent(address)}/summary`);
+  }
+
+  /** Read notification preferences using the merchant's signed GET proof. */
+  merchantNotificationPreferences(
+    address: string,
+    proof: NotificationPreferencesProof,
+  ): Promise<MerchantNotificationPreferences> {
+    return this.get<MerchantNotificationPreferences>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/notification-preferences`,
+      proof,
+    );
+  }
+
+  /**
+   * Replace the webhook event types enabled for this merchant. Sign
+   * `payflow-notification-preferences:set:v1:<merchant>:<sorted events>:<timestamp>`.
+   */
+  setMerchantNotificationPreferences(
+    address: string,
+    events: NotificationEvent[],
+    proof: NotificationPreferencesProof,
+  ): Promise<MerchantNotificationPreferences> {
+    return this.put<MerchantNotificationPreferences>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/notification-preferences`,
+      { events, ...proof },
+    );
   }
 
   merchantForecast(address: string, days?: number): Promise<ForecastResponse> {
     return this.get<ForecastResponse>(
-      `/api/merchants/${encodeURIComponent(address)}/forecast`,
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/forecast`,
       days !== undefined ? { days } : undefined,
     );
   }
 
   merchantSubscribers(address: string, query: PageQuery = {}): Promise<MerchantSubscribersResponse> {
     return this.get<MerchantSubscribersResponse>(
-      `/api/merchants/${encodeURIComponent(address)}/subscribers`,
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/subscribers`,
       query,
     );
   }
@@ -237,7 +333,7 @@ export class PayflowClient {
     query: { bucket?: ChurnBucketSize; limit?: number } = {},
   ): Promise<MerchantChurnResponse> {
     return this.get<MerchantChurnResponse>(
-      `/api/merchants/${encodeURIComponent(address)}/churn`,
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/churn`,
       query,
     );
   }
@@ -253,35 +349,136 @@ export class PayflowClient {
     query: { bucket?: ChurnBucketSize; from?: number; to?: number; limit?: number } = {},
   ): Promise<MerchantRevenueResponse> {
     return this.get<MerchantRevenueResponse>(
-      `/api/merchants/${encodeURIComponent(address)}/revenue`,
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/revenue`,
       query,
     );
   }
 
   subscriberSummary(address: string): Promise<SubscriberSummary> {
-    return this.get<SubscriberSummary>(`/api/subscribers/${encodeURIComponent(address)}/summary`);
+    return this.get<SubscriberSummary>(`${API_PATH}/subscribers/${encodeURIComponent(address)}/summary`);
+  }
+
+  /**
+   * The charges this subscriber will be billed over the next `days`, merged
+   * across every active mandate and ordered by when each one falls due.
+   *
+   * A mandate already due is projected at `now` (the keeper settles it on its
+   * next pass), then every `period`; `days` defaults to 30 and is capped at
+   * 365. `truncated` marks output clipped by the per-mandate cap.
+   */
+  subscriberUpcoming(address: string, days?: number): Promise<UpcomingChargesResponse> {
+    return this.get<UpcomingChargesResponse>(
+      `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming`,
+      days !== undefined ? { days } : undefined,
+    );
   }
 
   stats(): Promise<StatsResponse> {
-    return this.get<StatsResponse>("/api/stats");
+    return this.get<StatsResponse>(`${API_PATH}/stats`);
   }
 
   protocol(): Promise<ProtocolResponse> {
-    return this.get<ProtocolResponse>("/api/protocol");
+    return this.get<ProtocolResponse>(`${API_PATH}/protocol`);
   }
 
   vault(address: string): Promise<VaultBalancePage> {
-    return this.get<VaultBalancePage>(`/api/vault/${encodeURIComponent(address)}`);
+    return this.get<VaultBalancePage>(`${API_PATH}/vault/${encodeURIComponent(address)}`);
   }
 
   vaultEvents(address: string, query: PageQuery = {}): Promise<VaultEventPage> {
     return this.get<VaultEventPage>(
-      `/api/vault/${encodeURIComponent(address)}/events`,
+      `${API_PATH}/vault/${encodeURIComponent(address)}/events`,
       query,
     );
   }
 
   keeper(): Promise<KeeperHistoryResponse> {
-    return this.get<KeeperHistoryResponse>("/api/keeper");
+    return this.get<KeeperHistoryResponse>(`${API_PATH}/keeper`);
   }
+
+  /** Exchange a signed SEP-10 challenge for a short-lived JWT and a refresh token. */
+  auth(transaction: string): Promise<AuthTokenResponse> {
+    return this.request<AuthTokenResponse>(new URL(`${API_PATH}/auth`, this.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ transaction }),
+    });
+  }
+
+  /**
+   * Rotate a refresh token: returns a new short-lived JWT and the next refresh
+   * token. The consumed refresh token is revoked, so it cannot be used again.
+   */
+  rotateAuthToken(refreshToken: string): Promise<AuthTokenResponse> {
+    return this.request<AuthTokenResponse>(new URL(`${API_PATH}/auth/rotate`, this.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+  }
+
+  /** Register a webhook: proves control of the merchant address with a signed message. */
+  registerWebhook(
+    merchant: string,
+    url: string,
+    proof: WebhookProof,
+    secret?: string,
+  ): Promise<WebhookRegistration> {
+    return this.request<WebhookRegistration>(new URL(`${API_PATH}/webhooks`, this.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ merchant, url, secret, ...proof }),
+    });
+  }
+
+  /** List a merchant's webhooks, newest first, without their secrets. */
+  listWebhooks(merchant: string, proof: WebhookProof): Promise<WebhookListResponse> {
+    return this.get<WebhookListResponse>(
+      `${API_PATH}/webhooks`,
+      { merchant, ...proof },
+    );
+  }
+
+  /** Delete a merchant's webhook and drop its scheduled retries. */
+  deleteWebhook(id: number, proof: WebhookProof): Promise<void> {
+    return this.request<unknown>(new URL(`${API_PATH}/webhooks/${id}`, this.baseUrl), {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(proof),
+    }).then(() => undefined);
+  }
+
+  /** Rotate a webhook's signing secret: returns the new secret once. */
+  rotateWebhookSecret(id: number, proof: WebhookProof): Promise<WebhookRotation> {
+    return this.request<WebhookRotation>(new URL(`${API_PATH}/webhooks/${id}/rotate`, this.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(proof),
+    });
+  }
+
+  /** Send a webhook a signed `ping` through the normal delivery path. */
+  testWebhook(id: number, proof: WebhookProof): Promise<WebhookTestResult> {
+    return this.request<WebhookTestResult>(new URL(`${API_PATH}/webhooks/${id}/test`, this.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(proof),
+    });
+  }
+
+  /** List a webhook's last 100 delivery attempts, newest first. */
+  listWebhookDeliveries(id: number, proof: WebhookProof): Promise<WebhookDeliveriesResponse> {
+    return this.get<WebhookDeliveriesResponse>(
+      `${API_PATH}/webhooks/${id}/deliveries`,
+      { ...proof },
+    );
+  }
+}
+
+/** Proof of control of a merchant address for webhook management endpoints. */
+export interface WebhookProof {
+  /** Unix seconds, within ten minutes of the API's clock. */
+  timestamp: number;
+  /** Base64 ed25519 signature of the endpoint's documented message. */
+  signature: string;
 }

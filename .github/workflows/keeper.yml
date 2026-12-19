@@ -41,11 +41,15 @@ jobs:
       VAULT_ID: CBNQEWSYYQOKNX5KB62OFT6ID5TCVSWN4PS4AXAJK6IWUEXOLVN6DXII
       SUBSCRIPTION_ID: CD5YZUJU6WLFIHGAV4J2BV42GCVZE5ZGDUGSW5CBRIA47TQHSZZW3XMM
       INDEXER_START_LEDGER: "5110418"
+      # The public testnet RPC only serves about a week of events, so the start
+      # ledger above is long gone and there is no archive. Accept the gap: the
+      # demo indexes from the oldest ledger still served.
+      ALLOW_GAPS: "true"
       DATABASE_PATH: ./keeper.db
       KEEPER_ENABLED: "true"
       KEEPER_SECRET: ${{ secrets.KEEPER_SECRET }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
@@ -53,7 +57,7 @@ jobs:
       - run: npm ci
       # Restore the projection from the previous run so each run only indexes
       # the ledgers since then. A cache miss just means a full re-index.
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: keeper.db
           key: keeper-db-${{ env.SUBSCRIPTION_ID }}-${{ github.run_id }}
@@ -63,7 +67,7 @@ jobs:
       - name: Settle due mandates
         if: env.KEEPER_SECRET != ''
         run: npm run keeper
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always()
         with:
           path: keeper.db

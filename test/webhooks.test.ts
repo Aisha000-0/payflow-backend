@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test, describe, before, after } from "node:test";
 import type { Server } from "node:http";
-import { Keypair, StrKey } from "@stellar/stellar-sdk";
+import { Account, Keypair, StrKey, rpc, type Transaction } from "@stellar/stellar-sdk";
 import { openDatabase } from "../src/lib/db.ts";
 import { createApp } from "../src/app.ts";
 import { Indexer } from "../src/indexer.ts";
+import { Keeper, type KeeperRpc } from "../src/keeper.ts";
 import { WebhookDispatcher } from "../src/lib/webhooks.ts";
 import type { Config, NetworkConfig } from "../src/config.ts";
 import type { DecodedEvent } from "../src/lib/stellar.ts";
@@ -63,6 +64,7 @@ describe("webhooks", () => {
   const merchant = merchantKey.publicKey();
   const url = "https://payflow.example/webhooks";
   const secret = "test-webhook-secret";
+  const deliveryToken = "test-webhook-delivery-token";
 
   let db: ReturnType<typeof openDatabase>;
   let ix: Indexer;
@@ -78,10 +80,10 @@ describe("webhooks", () => {
   before(async () => {
     db = openDatabase(":memory:");
     ix = new Indexer(db, {} as never, {} as never);
-    ix.apply(ev("plan_created", [merchant, 1n], {
+    await ix.apply(ev("plan_created", [merchant, 1n], {
       token: "C", amount: 10_000_000n, period: 2_592_000n, name: "Pro",
     }));
-    ix.apply(ev("subscribed", [1n, SUBSCRIBER, merchant], {
+    await ix.apply(ev("subscribed", [1n, SUBSCRIBER, merchant], {
       plan_id: 1n, amount: 10_000_000n, period: 2_592_000n, next_charge: 1n,
     }));
 
@@ -99,6 +101,17 @@ describe("webhooks", () => {
         }
       }
       calls.push({ url: urlStr, headers, body: typeof init?.body === "string" ? init.body : "" });
+      if (urlStr.includes("/sensitive-error")) {
+        throw new Error(`request failed for ${urlStr} with ${secret} and ${deliveryToken}`);
+      }
+      if (urlStr.includes("/sensitive-response")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => `${secret} ${deliveryToken}`,
+          json: async () => ({ ok: true }),
+        } as unknown as Response;
+      }
       if (urlStr.includes("/failing")) throw new Error("down");
       return {
         status: 200,
@@ -112,6 +125,10 @@ describe("webhooks", () => {
       db,
       events: ix.events,
       fetchImpl: captured as unknown as typeof globalThis.fetch,
+      lookupImpl: async (hostname) => [{
+        address: hostname === "internal.payflow.example" ? "10.1.2.3" : "93.184.216.34",
+        family: 4,
+      }],
     });
     dispatcher.bind(ix.events);
 
@@ -218,9 +235,38 @@ describe("webhooks", () => {
     assert.equal(res.status, 400);
   });
 
+  test("registration refuses loopback IPs and hostnames resolving to private addresses", async () => {
+    for (const target of [
+      "http://127.0.0.1/admin",
+      "http://[::1]/admin",
+      "http://[::ffff:127.0.0.1]/admin",
+      "https://internal.payflow.example/hook",
+    ]) {
+      const timestamp = nowSec();
+      const res = await post("/api/webhooks", {
+        merchant,
+        url: target,
+        secret,
+        timestamp,
+        signature: sign(merchant, target, timestamp, seed),
+      });
+      assert.equal(res.status, 400, target);
+      assert.equal(
+        (res.body as { error: { code: string } }).error.code,
+        "invalid_request",
+        target,
+      );
+      assert.equal(
+        (db.prepare("SELECT COUNT(*) AS n FROM webhooks WHERE url = ?").get(target) as { n: number }).n,
+        0,
+        "unsafe target was not stored",
+      );
+    }
+  });
+
   test("a charge event dispatches a signed POST to each registered webhook", async () => {
     calls.length = 0;
-    ix.apply(ev("charged", [1n, SUBSCRIBER, merchant], {
+    await ix.apply(ev("charged", [1n, SUBSCRIBER, merchant], {
       amount: 9_900_000n, fee: 100_000n, charges_made: 1n, next_charge: 1_700_000_000n,
     }, "tx-charge-1"));
 
@@ -250,13 +296,77 @@ describe("webhooks", () => {
     assert.equal(call.headers["payflow-signature"], `sha256=${expected}`);
   });
 
-  test("delivery retries with backoff and gives up after five attempts", async () => {
+  test("delivery history never records receiver bodies or transport errors", async () => {
+    const bodyHook = await dispatcher.register(
+      merchant,
+      "https://payflow.example/sensitive-response",
+      secret,
+    );
+    await dispatcher.ping(merchant, bodyHook.id);
+
+    const bodyRow = db.prepare(
+      "SELECT response_body, error FROM webhook_deliveries WHERE webhook_id = ?",
+    ).get(bodyHook.id) as { response_body: string | null; error: string | null };
+    assert.equal(bodyRow.response_body, null);
+    assert.equal(bodyRow.error, null);
+
+    const errorHook = await dispatcher.register(
+      merchant,
+      `https://payflow.example/sensitive-error?token=${deliveryToken}`,
+      secret,
+    );
+    const outcome = await dispatcher.ping(merchant, errorHook.id);
+    assert.ok(outcome);
+    assert.equal(outcome.error, "delivery request failed");
+
+    const errorRow = db.prepare(
+      "SELECT response_body, error FROM webhook_deliveries WHERE webhook_id = ?",
+    ).get(errorHook.id) as { response_body: string | null; error: string | null };
+    assert.equal(errorRow.response_body, null);
+    assert.equal(errorRow.error, "delivery request failed");
+
+    const timestamp = nowSec();
+    const proof = `payflow-webhook-deliveries:v1:${merchant}:${errorHook.id}:${timestamp}`;
+    const query = new URLSearchParams({
+      merchant,
+      timestamp: String(timestamp),
+      signature: signMessage(proof, seed),
+    });
+    const historyUrl = `${base}/api/webhooks/${errorHook.id}/deliveries?${query}`;
+    const unauthorized = await fetch(
+      `${base}/api/webhooks/${errorHook.id}/deliveries?merchant=${merchant}`,
+    );
+    assert.equal(unauthorized.status, 400);
+    const invalidProof = new URLSearchParams({
+      merchant,
+      timestamp: String(timestamp),
+      signature: signMessage(proof, StrKey.encodeEd25519SecretSeed(crypto.getRandomValues(new Uint8Array(32)))),
+    });
+    assert.equal(
+      (await fetch(`${base}/api/webhooks/${errorHook.id}/deliveries?${invalidProof}`)).status,
+      401,
+    );
+
+    const response = await fetch(historyUrl);
+    assert.equal(response.status, 200);
+    const historyText = await response.text();
+    assert.equal(historyText.includes(secret), false);
+    assert.equal(historyText.includes(deliveryToken), false);
+    const history = JSON.parse(historyText) as {
+      deliveries: Array<{ error: string | null }>;
+    };
+    assert.equal(history.deliveries[0]!.error, "delivery request failed");
+    await dispatcher.deactivate(merchant, bodyHook.id);
+    await dispatcher.deactivate(merchant, errorHook.id);
+  });
+
+  test("delivery retries with backoff then opens a circuit after five attempts", async () => {
     const failing = Keypair.random().publicKey();
-    dispatcher.register(failing, "https://payflow.example/failing", "another-secret");
+    await dispatcher.register(failing, "https://payflow.example/failing", "another-secret");
     calls.length = 0;
 
     const T = nowSec();
-    ix.apply(ev("charged", [7n, SUBSCRIBER, failing], {
+    await ix.apply(ev("charged", [7n, SUBSCRIBER, failing], {
       amount: 5_000_000n, fee: 0n, charges_made: 1n, next_charge: 1n,
     }, "tx-charge-fail"));
     await waitFor(() => calls.length >= 1);
@@ -295,26 +405,28 @@ describe("webhooks", () => {
     }
     assert.equal(calls.length, 4, "attempts 2 through 4 happen at their retry times");
 
-    // Attempt 5 is due next; attempt 6 exceeds MAX_ATTEMPTS, so the delivery
-    // and the webhook are marked failed and nothing is retried after that.
+    // Attempt 5 opens the per-endpoint circuit and pauses the delivery until
+    // the cooldown expires.
     db.prepare("UPDATE webhook_deliveries SET retry_at = ? WHERE id = ?")
       .run(T - 1, row1.id);
     await dispatcher.retryDue(T);
     assert.equal(calls.length, 5, "fifth and final attempt");
     const row = db
       .prepare("SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT 1")
-      .get() as { attempt: number; status: string };
+      .get() as { attempt: number; status: string; retry_at: number };
     assert.equal(row.attempt, 5);
-    assert.equal(row.status, "failed");
+    assert.equal(row.status, "pending");
+    assert.ok(row.retry_at >= T + 899 && row.retry_at <= T + 901);
 
     const webhook = db.prepare("SELECT * FROM webhooks WHERE merchant = ?").get(failing) as {
-      failed: number; failures: number;
+      failed: number; failures: number; circuit_open_until: number | null;
     };
     assert.equal(webhook.failed, 1);
     assert.equal(webhook.failures, 5);
+    assert.ok(webhook.circuit_open_until! >= T + 899);
 
     calls.length = 0;
-    ix.apply(ev("charged", [8n, SUBSCRIBER, failing], {
+    await ix.apply(ev("charged", [8n, SUBSCRIBER, failing], {
       amount: 1n, fee: 0n, charges_made: 1n, next_charge: 1n,
     }, "tx-charge-after-giveup"));
     await new Promise((resolve) => setImmediate(resolve));
@@ -322,12 +434,41 @@ describe("webhooks", () => {
     assert.equal(calls.length, 0, "a failed webhook receives nothing more");
   });
 
+  test("an open circuit pauses delivery and resumes after cooldown", async () => {
+    const merchantWithCircuit = Keypair.random().publicKey();
+    const hook = await dispatcher.register(
+      merchantWithCircuit,
+      "https://payflow.example/circuit-recovery",
+      "circuit-secret",
+    );
+    const now = nowSec();
+    db.prepare(
+      "UPDATE webhooks SET failed = 1, failures = 5, circuit_open_until = ? WHERE id = ?",
+    ).run(now + 60, hook.id);
+
+    calls.length = 0;
+    assert.equal(await dispatcher.ping(merchantWithCircuit, hook.id), null);
+    assert.equal(calls.length, 0, "an open circuit receives no test delivery");
+
+    db.prepare("UPDATE webhooks SET circuit_open_until = ? WHERE id = ?")
+      .run(now - 1, hook.id);
+    const result = await dispatcher.ping(merchantWithCircuit, hook.id);
+    assert.ok(result);
+    assert.equal(result.status, "delivered");
+
+    const webhook = db.prepare("SELECT failed, failures, circuit_open_until FROM webhooks WHERE id = ?")
+      .get(hook.id) as { failed: number; failures: number; circuit_open_until: number | null };
+    assert.equal(webhook.failed, 0);
+    assert.equal(webhook.failures, 0);
+    assert.equal(webhook.circuit_open_until, null);
+  });
+
   test("retryDue delivers pending deliveries at their retry time", async () => {
     const ok = Keypair.random().publicKey();
-    dispatcher.register(ok, "https://payflow.example/ok", "ok-secret");
+    await dispatcher.register(ok, "https://payflow.example/ok", "ok-secret");
     calls.length = 0;
 
-    ix.apply(ev("charged", [9n, SUBSCRIBER, ok], {
+    await ix.apply(ev("charged", [9n, SUBSCRIBER, ok], {
       amount: 1n, fee: 0n, charges_made: 1n, next_charge: 1n,
     }, "tx-charge-ok"));
 
@@ -338,7 +479,7 @@ describe("webhooks", () => {
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
     const id = (db.prepare("SELECT id FROM webhooks WHERE merchant = ?").get(ok) as { id: number }).id;
-    assert.equal(dispatcher.pendingCount(id), 0, "a delivered webhook has no pending deliveries");
+    assert.equal(await dispatcher.pendingCount(id), 0, "a delivered webhook has no pending deliveries");
   });
   describe("listing and deleting", () => {
     const ownerSeed = StrKey.encodeEd25519SecretSeed(crypto.getRandomValues(new Uint8Array(32)));
@@ -360,9 +501,9 @@ describe("webhooks", () => {
       });
 
     test("lists the merchant's webhooks without their secrets", async () => {
-      const first = dispatcher.register(owner, "https://owner.example/a", "secret-aaaa-1234");
-      const second = dispatcher.register(owner, "https://owner.example/b");
-      dispatcher.register(other, "https://other.example/x", "not-yours");
+      const first = await dispatcher.register(owner, "https://owner.example/a", "secret-aaaa-1234");
+      const second = await dispatcher.register(owner, "https://owner.example/b");
+      await dispatcher.register(other, "https://other.example/x", "not-yours");
 
       const t = nowSec();
       const res = await fetch(listUrl(owner, t, listSig(owner, t, ownerSeed)));
@@ -376,6 +517,11 @@ describe("webhooks", () => {
       assert.deepEqual(body.webhooks.map((w) => w.id), [second.id, first.id], "newest first, own only");
       assert.equal(body.webhooks[1]!.secretLast4, "1234");
       assert.equal(body.webhooks[1]!.url, "https://owner.example/a");
+      assert.deepEqual(
+        body.webhooks[1]!.events,
+        ["charged", "charge.failing", "charge.recovered"],
+        "the listing says which events the webhook receives",
+      );
       assert.equal(body.webhooks[1]!.failed, false);
       assert.equal("secret" in body.webhooks[1]!, false);
     });
@@ -406,7 +552,7 @@ describe("webhooks", () => {
     });
 
     test("deleting with a wrong or expired signature is a 401 and deletes nothing", async () => {
-      const hook = dispatcher.register(owner, "https://owner.example/keep", "keep-secret");
+      const hook = await dispatcher.register(owner, "https://owner.example/keep", "keep-secret");
       const t = nowSec();
       let res = await del(hook.id, { merchant: owner, timestamp: t, signature: deleteSig(owner, hook.id, t, otherSeed) });
       assert.equal(res.status, 401);
@@ -421,7 +567,7 @@ describe("webhooks", () => {
     });
 
     test("a merchant cannot delete another merchant's webhook", async () => {
-      const theirs = dispatcher.register(other, "https://other.example/y", "theirs");
+      const theirs = await dispatcher.register(other, "https://other.example/y", "theirs");
       const t = nowSec();
       const res = await del(theirs.id, { merchant: owner, timestamp: t, signature: deleteSig(owner, theirs.id, t, ownerSeed) });
       assert.equal(res.status, 404);
@@ -432,8 +578,8 @@ describe("webhooks", () => {
     test("a deleted webhook receives no further deliveries", async () => {
       const seedC = StrKey.encodeEd25519SecretSeed(crypto.getRandomValues(new Uint8Array(32)));
       const merchantC = Keypair.fromSecret(seedC).publicKey();
-      const keep = dispatcher.register(merchantC, "https://c.example/keep", "keep");
-      const gone = dispatcher.register(merchantC, "https://c.example/failing-gone", "gone");
+      const keep = await dispatcher.register(merchantC, "https://c.example/keep", "keep");
+      const gone = await dispatcher.register(merchantC, "https://c.example/failing-gone", "gone");
 
       // A charge leaves a pending retry on the failing endpoint.
       calls.length = 0;
@@ -443,12 +589,12 @@ describe("webhooks", () => {
       await waitFor(() => calls.length >= 2);
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(dispatcher.pendingCount(gone.id), 1);
+      assert.equal(await dispatcher.pendingCount(gone.id), 1);
 
       const t = nowSec();
       const res = await del(gone.id, { merchant: merchantC, timestamp: t, signature: deleteSig(merchantC, gone.id, t, seedC) });
       assert.equal(res.status, 204);
-      assert.equal(dispatcher.pendingCount(gone.id), 0, "scheduled retries are dropped");
+      assert.equal(await dispatcher.pendingCount(gone.id), 0, "scheduled retries are dropped");
 
       // Neither the retry loop nor a new charge reaches the deleted endpoint.
       calls.length = 0;
@@ -459,7 +605,10 @@ describe("webhooks", () => {
       await waitFor(() => calls.length >= 1);
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(calls.map((c) => c.url), ["https://c.example/keep"]);
+      const merchantCalls = calls.filter((call) =>
+        call.url === "https://c.example/keep" || call.url === "https://c.example/failing-gone",
+      );
+      assert.deepEqual(merchantCalls.map((c) => c.url), ["https://c.example/keep"]);
 
       // It is gone from the list, and deleting it again is a 404.
       const listed = (await (await fetch(listUrl(merchantC, t, listSig(merchantC, t, seedC)))).json()) as {
@@ -471,7 +620,7 @@ describe("webhooks", () => {
     });
 
     test("the delete proof may be sent as query parameters", async () => {
-      const hook = dispatcher.register(owner, "https://owner.example/q", "q-secret");
+      const hook = await dispatcher.register(owner, "https://owner.example/q", "q-secret");
       const t = nowSec();
       const query = new URLSearchParams({
         merchant: owner,
@@ -481,5 +630,165 @@ describe("webhooks", () => {
       const res = await fetch(`${base}/api/webhooks/${hook.id}?${query}`, { method: "DELETE" });
       assert.equal(res.status, 204);
     });
+  });
+});
+
+/** Issue #145: the keeper's streak events reach the merchant's webhooks. */
+describe("charge streak webhooks", () => {
+  const merchant = Keypair.random().publicKey();
+  const secret = "streak-secret";
+  const received: Array<{ url: string; signature: string | null; raw: string }> = [];
+  const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    received.push({
+      url: String(input),
+      signature: new Headers(init?.headers).get("Payflow-Signature"),
+      raw: String(init?.body),
+    });
+    return new Response("ok", { status: 200 });
+  };
+  const dispatcherFor = (db: ReturnType<typeof openDatabase>): WebhookDispatcher =>
+    new WebhookDispatcher({
+      db,
+      fetchImpl: fetchImpl as typeof fetch,
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+
+  test("charge.failing carries the mandate, shortfall and next retry, signed like a charge", async () => {
+    received.length = 0;
+    const db = openDatabase(":memory:");
+    const dispatcher = dispatcherFor(db);
+    const hook = await dispatcher.register(merchant, "https://merchant.example/streaks", secret);
+
+    await dispatcher.onChargeStreak({
+      kind: "charge.failing",
+      mandateId: 7,
+      subscriber: SUBSCRIBER,
+      merchant,
+      failures: 3,
+      attemptId: 42,
+      shortfall: "600",
+      nextRetryAt: 10_420,
+      errorCode: "INSUFFICIENT_BALANCE",
+    });
+
+    assert.equal(received.length, 1);
+    const [delivery] = received;
+    assert.deepEqual(JSON.parse(delivery!.raw), {
+      event: "charge.failing",
+      mandate_id: 7,
+      subscriber: SUBSCRIBER,
+      merchant,
+      failures: 3,
+      shortfall: "600",
+      next_retry_at: 10_420,
+      error_code: "INSUFFICIENT_BALANCE",
+    });
+    assert.equal(
+      delivery!.signature,
+      `sha256=${createHmac("sha256", secret).update(delivery!.raw).digest("hex")}`,
+    );
+    assert.equal((await dispatcher.history(merchant, hook.id))![0]!.eventId, "charge.failing:7:42");
+    db.close();
+  });
+
+  test("charge.recovered carries the settling transaction", async () => {
+    received.length = 0;
+    const db = openDatabase(":memory:");
+    const dispatcher = dispatcherFor(db);
+    dispatcher.register(merchant, "https://merchant.example/streaks", secret);
+
+    await dispatcher.onChargeStreak({
+      kind: "charge.recovered",
+      mandateId: 7,
+      subscriber: SUBSCRIBER,
+      merchant,
+      failures: 4,
+      attemptId: 43,
+      txHash: "ab".repeat(32),
+    });
+
+    assert.deepEqual(JSON.parse(received[0]!.raw), {
+      event: "charge.recovered",
+      mandate_id: 7,
+      subscriber: SUBSCRIBER,
+      merchant,
+      failures: 4,
+      tx_hash: "ab".repeat(32),
+    });
+    db.close();
+  });
+
+  test("a merchant without webhooks is sent nothing", async () => {
+    received.length = 0;
+    const db = openDatabase(":memory:");
+    await dispatcherFor(db).onChargeStreak({
+      kind: "charge.recovered",
+      mandateId: 7,
+      subscriber: SUBSCRIBER,
+      merchant,
+      failures: 3,
+      attemptId: 1,
+      txHash: null,
+    });
+    assert.equal(received.length, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM webhook_deliveries").get() as { n: number }).n, 0);
+    db.close();
+  });
+
+  test("a failing then settling mandate is delivered each event once per streak", async () => {
+    received.length = 0;
+    const db = openDatabase(":memory:");
+    const dispatcher = dispatcherFor(db);
+    dispatcher.register(merchant, "https://merchant.example/streaks", secret);
+    db.prepare(
+      `INSERT INTO mandates (id, subscriber, merchant, plan_id, amount, period, next_charge, status, ledger)
+       VALUES (1, ?, ?, 1, '10', 60, 1000, 'Active', 1)`,
+    ).run(SUBSCRIBER, merchant);
+
+    const key = Keypair.random();
+    const state = { failing: true };
+    const server = {
+      getFeeStats: async () => ({ sorobanInclusionFee: { p90: "100" } }),
+      getAccount: async () => new Account(key.publicKey(), "1"),
+      prepareTransaction: async (tx: Transaction) => {
+        if (state.failing) throw new Error("HostError: Error(Contract, #3)");
+        return tx;
+      },
+      sendTransaction: async (tx: Transaction) => ({
+        status: "PENDING",
+        hash: Buffer.from(tx.hash()).toString("hex"),
+      }),
+      getTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }),
+    } as unknown as KeeperRpc;
+    const keeper = new Keeper(
+      db,
+      server,
+      {
+        SUBSCRIPTION_ID: StrKey.encodeContract(Buffer.alloc(32)),
+        NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
+        KEEPER_SECRET: key.secret(),
+        KEEPER_MAX_FEE: "100000",
+      } as unknown as Config,
+      (event) => dispatcher.onChargeStreak(event),
+    );
+
+    // Five failed passes, each at the mandate's retry time, then a settlement
+    // and one more pass that finds nothing due.
+    let now = 10_000;
+    for (let pass = 0; pass < 5; pass += 1) {
+      await keeper.tick(now);
+      now += keeper.retryIn(1, now);
+    }
+    state.failing = false;
+    await keeper.tick(now);
+    await keeper.tick(now);
+    await waitFor(() => received.length >= 2);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(
+      received.map((r) => (JSON.parse(r.raw) as { event: string }).event),
+      ["charge.failing", "charge.recovered"],
+    );
+    db.close();
   });
 });

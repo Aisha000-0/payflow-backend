@@ -2,6 +2,8 @@ import { Router } from "express";
 import type { EventEmitter } from "node:events";
 import type { DatabaseSync } from "node:sqlite";
 import type { TokenMetadataService } from "../lib/tokens.ts";
+import type { Storage } from "../lib/store/types.ts";
+import { asStorage } from "../lib/store/index.ts";
 import type { WebhookDispatcher } from "../lib/webhooks.ts";
 import { authRouter, type Sep10Auth } from "./auth.ts";
 import { mandatesRouter } from "./mandates.ts";
@@ -19,12 +21,14 @@ import { tokensRouter } from "./tokens.ts";
 import { streamRouter } from "./stream.ts";
 import { vaultRouter } from "./vault.ts";
 import { webhooksRouter } from "./webhooks.ts";
+import { notificationPreferencesRouter } from "./notification-preferences.ts";
+import { keysRouter } from "./keys.ts";
 
 export { defaultMerchantSummaryCache, MerchantSummaryCache };
 
 export interface NetworkRoutes {
   name: string;
-  db: DatabaseSync;
+  db: Storage | DatabaseSync;
   summaryCache?: MerchantSummaryCache | undefined;
   defaultToken?: string | undefined;
   /** Resolves this network's token contract ids to symbol/name/decimals. */
@@ -52,7 +56,7 @@ export function buildApiRouter(networks: NetworkRoutes[]): Router {
     router.use(
       `/${network.name}`,
       buildRoutes(
-        network.db,
+        asStorage(network.db),
         network.tokens,
         network.summaryCache,
         network.defaultToken,
@@ -64,7 +68,7 @@ export function buildApiRouter(networks: NetworkRoutes[]): Router {
   }
   router.use(
     buildRoutes(
-      defaultNetwork.db,
+      asStorage(defaultNetwork.db),
       defaultNetwork.tokens,
       defaultNetwork.summaryCache,
       defaultNetwork.defaultToken,
@@ -92,7 +96,7 @@ export function buildApiRouter(networks: NetworkRoutes[]): Router {
  * amounts and `tokensRouter` serves them directly.
  */
 export function buildRoutes(
-  db: DatabaseSync,
+  db: Storage,
   tokens: TokenMetadataService,
   summaryCache: MerchantSummaryCache = defaultMerchantSummaryCache,
   defaultToken?: string,
@@ -110,9 +114,11 @@ export function buildRoutes(
   r.use(protocolRouter(db));
   r.use(mandatesRouter(db, tokens));
   r.use(merchantsRouter(db, summaryCache, defaultToken));
-  r.use(subscribersRouter(db));
+  r.use(notificationPreferencesRouter(db, auth));
+  r.use(subscribersRouter(db, auth));
   r.use(statsRouter(db));
   r.use(tokensRouter(tokens));
+  r.use(keysRouter(db, auth));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));
   if (webhooks) r.use(webhooksRouter(db, webhooks, auth));

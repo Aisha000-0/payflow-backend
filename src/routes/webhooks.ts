@@ -1,12 +1,16 @@
 import { Router, type Request, type Response } from "express";
 import { Keypair } from "@stellar/stellar-sdk";
 import { z } from "zod";
-import type { DatabaseSync } from "node:sqlite";
 import { WebhookDispatcher } from "../lib/webhooks.ts";
+import {
+  DEFAULT_NOTIFICATION_EVENTS,
+  NOTIFICATION_EVENTS,
+} from "../lib/notification-preferences.ts";
+import type { Storage } from "../lib/store/types.ts";
 import type { WebhookDeliveriesResponse, WebhookListResponse } from "./types.ts";
 import { sessionOf, type Sep10Auth } from "./auth.ts";
 import { sendApiError } from "./errors.ts";
-import { addressSchema, validate } from "./validate.ts";
+import { addressSchema, idSchema, queryOnly, validate } from "./validate.ts";
 
 /** A registration proves control of the merchant's Stellar address: the
  *  merchant signs `payflow-webhook:v1:<merchant>:<url>:<timestamp>` with
@@ -37,47 +41,61 @@ const timestampSchema = z
   .transform(Number)
   .refine((value) => Number.isSafeInteger(value), "must be a unix timestamp in seconds");
 
+/**
+ * The event types a webhook may subscribe to (#271): one or more of the
+ * notification event names, without duplicates. Omitting the list subscribes
+ * to every event, the behaviour before filtering existed; an explicit list is
+ * validated so a typo cannot silently stop a merchant's deliveries.
+ */
+const eventsSchema = z
+  .array(z.enum(NOTIFICATION_EVENTS))
+  .min(1, "must subscribe to at least one event type")
+  .max(NOTIFICATION_EVENTS.length)
+  .refine((events) => new Set(events).size === events.length, "event types must not contain duplicates");
+
 /** What a registration asks for, whichever way the caller proves who it is. */
 const registrationSchema = z.object({
   url: z
     .string()
+    .max(2_048)
     .url()
     .refine(
       (value) => {
         try {
-          return ["http:", "https:"].includes(new URL(value).protocol);
+          const url = new URL(value);
+          return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
         } catch {
           return false;
         }
       },
-      "must be an http(s) URL",
+      "must be an http(s) URL without credentials",
     ),
   /** HMAC key used to sign deliveries; generated when absent. */
   secret: z.string().min(1).max(1_000).optional(),
+  /** Event types to receive; every supported one when absent (#271). */
+  events: eventsSchema.optional(),
 });
 
 const registerSchema = registrationSchema.extend({
   merchant: addressSchema,
   /** Base64-encoded ed25519 signature of the signed message. */
-  signature: z.string().min(1),
+  signature: z.string().min(1).max(128),
   /** Replay window of ten minutes. */
   timestamp: timestampSchema,
-});
+}).strict();
 
 /** A registration under a SEP-10 token: the merchant is the token's account. */
-const sessionRegisterSchema = registrationSchema.extend({ merchant: addressSchema.optional() });
+const sessionRegisterSchema = registrationSchema.extend({ merchant: addressSchema.optional() }).strict();
 
 /** The proof a merchant sends to list or delete its webhooks. */
 const proofSchema = z.object({
   merchant: addressSchema,
-  signature: z.string().min(1),
+  signature: z.string().min(1).max(128),
   timestamp: timestampSchema,
-});
+}).strict();
 
 /** Under a SEP-10 token a `merchant`, when given, must be the token's account. */
-const sessionSchema = z.object({ merchant: addressSchema.optional() });
-
-const idSchema = z.coerce.number().int().positive();
+const sessionSchema = z.object({ merchant: addressSchema.optional() }).strict();
 
 /** Whether `timestamp` is inside the replay window around the server's clock. */
 function fresh(timestamp: number): boolean {
@@ -118,17 +136,16 @@ function authorized(
   signature: string,
   timestamp: number,
 ): boolean {
+  // `details` belongs to `invalid_request` only (see the README's "Error
+  // responses" table and the OpenAPI Error schema), so a 401 carries copy
+  // but no field list.
   if (!fresh(timestamp)) {
-    sendApiError(res, req, 401, "unauthorized", "The signature has expired; sign a fresh timestamp.", [
-      { path: "timestamp", message: "must be within ten minutes of the server's clock" },
-    ]);
+    sendApiError(res, req, 401, "unauthorized", "The signature has expired; sign a fresh timestamp.");
     return false;
   }
   const bytes = signatureBytesOf(signature);
   if (bytes === null || !verifies(merchant, message, bytes)) {
-    sendApiError(res, req, 401, "unauthorized", "The signature does not prove control of the merchant address.", [
-      { path: "signature", message: "signature does not prove control of the merchant address" },
-    ]);
+    sendApiError(res, req, 401, "unauthorized", "The signature does not prove control of the merchant address.");
     return false;
   }
   return true;
@@ -136,9 +153,7 @@ function authorized(
 
 /** Answer a SEP-10 session whose account is not the merchant the request names. */
 function sendWrongAccount(req: Request, res: Response): void {
-  sendApiError(res, req, 401, "unauthorized", "The bearer token was issued for a different account.", [
-    { path: "merchant", message: "must be the account the bearer token was issued to" },
-  ]);
+  sendApiError(res, req, 401, "unauthorized", "The bearer token was issued for a different account.");
 }
 
 /**
@@ -183,27 +198,36 @@ function merchantOf(
  * Every route also accepts a SEP-10 JWT (`Authorization: Bearer`, see
  * `auth.ts`) in place of its signed message.
  */
-export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, auth?: Sep10Auth): Router {
+export function webhooksRouter(db: Storage, dispatcher: WebhookDispatcher, auth?: Sep10Auth): Router {
   const r = Router();
 
-  r.post("/webhooks", async (req, res) => {
+  r.post("/webhooks", queryOnly(), async (req, res) => {
     const session = sessionOf(req, res, auth);
     if (!session.ok) return;
     if (session.value !== null) {
       const parsed = validate(req, res, "body", sessionRegisterSchema, req.body ?? {});
       if (!parsed.ok) return;
-      const { merchant, url, secret } = parsed.value;
+      const { merchant, url, secret, events } = parsed.value;
       if (merchant !== undefined && merchant !== session.value) {
         sendWrongAccount(req, res);
         return;
       }
-      res.json({ ...dispatcher.register(session.value, url, secret), active: true });
+      if (!(await dispatcher.isPublicTarget(url))) {
+        sendApiError(res, req, 400, "invalid_request", undefined, [
+          { path: "url", message: "must resolve only to public addresses" },
+        ]);
+        return;
+      }
+      res.json({
+        ...(await dispatcher.register(session.value, url, secret, events ?? [...DEFAULT_NOTIFICATION_EVENTS])),
+        active: true,
+      });
       return;
     }
 
     const parsed = validate(req, res, "body", registerSchema, req.body);
     if (!parsed.ok) return;
-    const { merchant, url, secret, signature, timestamp } = parsed.value;
+    const { merchant, url, secret, signature, timestamp, events } = parsed.value;
 
     if (!fresh(timestamp)) {
       sendApiError(res, req, 400, "invalid_request", undefined, [
@@ -227,7 +251,19 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
       return;
     }
 
-    const registration = dispatcher.register(merchant, url, secret);
+    if (!(await dispatcher.isPublicTarget(url))) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "url", message: "must resolve only to public addresses" },
+      ]);
+      return;
+    }
+
+    const registration = await dispatcher.register(
+      merchant,
+      url,
+      secret,
+      events ?? [...DEFAULT_NOTIFICATION_EVENTS],
+    );
     res.json({ ...registration, active: true });
   });
 
@@ -238,13 +274,13 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
    * The proof travels in the query string: `merchant`, `timestamp` and
    * `signature` over `payflow-webhook-list:v1:<merchant>:<timestamp>`.
    */
-  r.get("/webhooks", (req, res) => {
+  r.get("/webhooks", queryOnly("merchant", "timestamp", "signature"), async (req, res) => {
     const merchant = merchantOf(req, res, auth, "query", req.query, (m, t) => `${LIST_MESSAGE_PREFIX}:${m}:${t}`);
     if (merchant === null) return;
 
     const body: WebhookListResponse = {
       merchant,
-      webhooks: dispatcher.listForMerchant(merchant),
+      webhooks: await dispatcher.listForMerchant(merchant),
     };
     res.setHeader("Cache-Control", "no-store");
     res.json(body);
@@ -259,11 +295,15 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
    * that does not exist, is already deleted or belongs to another merchant
    * is a 404, so the endpoint does not reveal other merchants' ids.
    */
-  r.delete("/webhooks/:id", (req, res) => {
+  r.delete("/webhooks/:id", queryOnly("merchant", "timestamp", "signature"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const hasBody =
       typeof req.body === "object" && req.body !== null && Object.keys(req.body as object).length > 0;
+    if (hasBody) {
+      const query = validate(req, res, "query", z.object({}).strict(), req.query);
+      if (!query.ok) return;
+    }
     const merchant = merchantOf(
       req,
       res,
@@ -274,7 +314,7 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
     );
     if (merchant === null) return;
 
-    if (!dispatcher.deactivate(merchant, id.value)) {
+    if (!await dispatcher.deactivate(merchant, id.value)) {
       sendApiError(res, req, 404, "not_found", "No webhook with that id is registered for this merchant.");
       return;
     }
@@ -287,13 +327,13 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
    * `Payflow-Signature`) until `previousSecretExpiresAt`. The proof is a
    * JSON body signed over `payflow-webhook-rotate:v1:<merchant>:<id>:<timestamp>`.
    */
-  r.post("/webhooks/:id/rotate", (req, res) => {
+  r.post("/webhooks/:id/rotate", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const merchant = merchantOf(req, res, auth, "body", req.body, (m, t) => `${ROTATE_MESSAGE_PREFIX}:${m}:${id.value}:${t}`);
     if (merchant === null) return;
 
-    const rotation = dispatcher.rotateSecret(merchant, id.value);
+    const rotation = await dispatcher.rotateSecret(merchant, id.value);
     if (rotation === null) {
       sendApiError(res, req, 404, "not_found", "No webhook with that id is registered for this merchant.");
       return;
@@ -308,7 +348,7 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
    * latency). The proof is a JSON body signed over
    * `payflow-webhook-test:v1:<merchant>:<id>:<timestamp>`.
    */
-  r.post("/webhooks/:id/test", async (req, res) => {
+  r.post("/webhooks/:id/test", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const merchant = merchantOf(req, res, auth, "body", req.body, (m, t) => `${TEST_MESSAGE_PREFIX}:${m}:${id.value}:${t}`);
@@ -329,13 +369,13 @@ export function webhooksRouter(db: DatabaseSync, dispatcher: WebhookDispatcher, 
    * keeps its history. The proof travels in the query string, signed over
    * `payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>`.
    */
-  r.get("/webhooks/:id/deliveries", (req, res) => {
+  r.get("/webhooks/:id/deliveries", queryOnly("merchant", "timestamp", "signature"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const merchant = merchantOf(req, res, auth, "query", req.query, (m, t) => `${DELIVERIES_MESSAGE_PREFIX}:${m}:${id.value}:${t}`);
     if (merchant === null) return;
 
-    const deliveries = dispatcher.history(merchant, id.value);
+    const deliveries = await dispatcher.history(merchant, id.value);
     if (deliveries === null) {
       sendApiError(res, req, 404, "not_found", "No webhook with that id is registered for this merchant.");
       return;

@@ -22,6 +22,24 @@ export type RpcLike = Pick<
   | "getLedgerEntries"
 >;
 
+/**
+ * The RPC calls the keeper needs. A subset of {@link RpcLike} with
+ * `simulateTransaction` made optional: the vault-balance pre-check is an
+ * optimisation, so an RPC that cannot simulate settles exactly as before.
+ *
+ * Defined here — the central Stellar module — so a test fake only imports
+ * this type rather than re-defining an equivalent subset in each test file.
+ */
+export type KeeperRpc = Pick<
+  rpc.Server,
+  | "getAccount"
+  | "getFeeStats"
+  | "prepareTransaction"
+  | "sendTransaction"
+  | "getTransaction"
+> &
+  Partial<Pick<rpc.Server, "simulateTransaction" | "getLedgerEntries">>;
+
 /** Where failover currently stands; reported by /health. */
 export interface RpcStatus {
   /** URL of the endpoint calls currently go to. */
@@ -241,8 +259,11 @@ export function makeRpc(
     urls = target.SOROBAN_RPC_URL;
   } else if ("rpcUrls" in target && Array.isArray((target as { rpcUrls: string[] }).rpcUrls)) {
     urls = (target as { rpcUrls: string[] }).rpcUrls;
-  } else if ("rpcUrl" in target && typeof target.rpcUrl === "string") {
-    urls = target.rpcUrl.split(",").map((s) => s.trim()).filter(Boolean);
+  } else if ("rpcUrl" in target) {
+    // A network carries either the parsed list from SOROBAN_RPC_URL or the
+    // single string of a per-network override.
+    const raw = target.rpcUrl as string | string[];
+    urls = Array.isArray(raw) ? raw : raw.split(",").map((s) => s.trim()).filter(Boolean);
   }
   return new FailoverRpc(urls, dial);
 }

@@ -30,11 +30,20 @@ export interface SchemaObject {
   examples?: unknown[];
   enum?: unknown[];
   items?: SchemaObject;
+  /** The fewest entries an array must have. */
+  maxLength?: number;
+  minItems?: number;
+  /** The most entries an array may have. */
+  maxItems?: number;
+  /** Whether an array's entries must all differ. */
+  uniqueItems?: boolean;
   properties?: Record<string, SchemaObject>;
   required?: string[];
   additionalProperties?: boolean | SchemaObject;
   /** A schema that must satisfy every listed schema. */
   allOf?: SchemaObject[];
+  /** A schema that must satisfy exactly one of the listed schemas. */
+  oneOf?: SchemaObject[];
   $ref?: string;
   minimum?: number;
   maximum?: number;
@@ -55,6 +64,7 @@ export interface ParameterObject {
 export interface ResponseObject {
   description: string;
   content?: Record<string, { schema: SchemaObject }>;
+  headers?: Record<string, { description?: string; schema: SchemaObject }>;
 }
 
 /** One operation (a method on a path). */
@@ -99,6 +109,45 @@ export interface OpenApiDocument {
 /** The API version, as `package.json` has it. */
 const API_VERSION = "0.2.0";
 
+/** The canonical, versioned root of the read API. */
+const API_V1 = "/api/v1";
+/** The unversioned root, an alias of `API_V1` for existing clients. */
+const API_ALIAS = "/api";
+
+/**
+ * The human-readable API reference, served at `/api/docs`.
+ *
+ * The page and its scripts are all served by this process: ReDoc's
+ * standalone bundle comes from the npm package at runtime, never from a CDN,
+ * so the documentation works offline and inside a locked-down network. The
+ * bootstrap is an external module rather than an inline script, which keeps
+ * the page compatible with the default `script-src 'self'` policy; it imports
+ * the bundle's `init` export (ReDoc 3 ships an ES module).
+ */
+export const DOCS_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Payflow API documentation</title>
+    <style>body { margin: 0; padding: 0; }</style>
+  </head>
+  <body>
+    <div id="redoc-container"></div>
+    <script type="module" src="/api/docs/docs.js"></script>
+  </body>
+</html>
+`;
+
+/**
+ * The page's bootstrap script: point ReDoc at the OpenAPI document this
+ * instance serves. ReDoc's own bundle is served beside it.
+ */
+export const DOCS_INIT_SCRIPT = `import { init } from "/api/docs/redoc.standalone.js";
+
+init("/api/openapi.json", {}, document.getElementById("redoc-container"));
+`;
+
 /**
  * The API changelog, which also carries the deprecation policy.
  *
@@ -142,6 +191,27 @@ const limitParameter = (): ParameterObject => ({
   required: false,
   description: "How many rows to return. Capped at 200; a larger value is not an error.",
   schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+});
+
+/**
+ * A query parameter bounding a range: unix seconds or an ISO 8601
+ * date/date-time, both inclusive at the endpoints. A date-only `from` starts
+ * the day and a date-only `to` ends it, both in UTC.
+ */
+const dateBoundParameter = (name: "from" | "to", description: string): ParameterObject => ({
+  name,
+  in: "query",
+  required: false,
+  description,
+  schema: {
+    oneOf: [
+      { type: "integer", minimum: 0, description: "Unix seconds." },
+      {
+        type: "string",
+        description: "An ISO 8601 date or date-time with a timezone, e.g. `2026-10-01`.",
+      },
+    ],
+  },
 });
 
 /** A query parameter holding a number of days. */
@@ -208,12 +278,32 @@ const addressParameter = (name = "address"): ParameterObject => ({
   schema: { type: "string", description: ADDRESS_DESCRIPTION },
 });
 
+/** A path parameter that must be a merchant account rather than a contract. */
+const merchantAccountParameter = (): ParameterObject => ({
+  name: "address",
+  in: "path",
+  required: true,
+  description: "The merchant's Stellar account address (G...).",
+  schema: { type: "string", pattern: "^G[A-Z2-7]{55}$" },
+});
+
 /** The structured error envelope every non-2xx response uses. */
 const errorResponse = (description: string): ResponseObject => ({
   description,
   content: {
     "application/json": {
       schema: { $ref: "#/components/schemas/Error" },
+    },
+  },
+});
+
+/** A transient 503 that carries a `Retry-After` header with the suggested wait in seconds. */
+const transient503 = (description: string): ResponseObject => ({
+  ...errorResponse(description),
+  headers: {
+    "Retry-After": {
+      description: "Suggested number of seconds to wait before retrying the request.",
+      schema: { type: "integer", example: 30 },
     },
   },
 });
@@ -284,8 +374,9 @@ const unauthorizedProof = (): ResponseObject =>
 /**
  * The paths of the read API, mounted under `root`.
  *
- * `root` is `/api` for the default network and `/api/<name>` for every extra
- * network the instance serves.
+ * `root` is `/api/v1` for the default network and `/api/v1/<name>` for every
+ * extra network the instance serves. The unversioned `/api` paths are built
+ * from the same function, so the two surfaces cannot drift apart.
  */
 function apiPaths(root: string): Record<string, PathItemObject> {
   const p = (path: string): string => `${root}${path}`;
@@ -295,10 +386,25 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["plans"],
         summary: "List published plans",
         description:
-          "Plans a merchant has published, newest first. Each amount is a decimal string in the plan's token's smallest unit. With `sort=subscribers` the plans are ranked by active mandates instead, most first, ties broken by plan id ascending: one page of `limit` plans, so `nextCursor` is null and `cursor` is refused.",
+          "Plans a merchant has published, newest first. Each plan includes the number of distinct subscribers with at least one active mandate. With `sort=subscribers` the plans are ranked by this maintained count, most first, ties broken by plan id ascending: one page of `limit` plans, so `nextCursor` is null and `cursor` is refused.",
         operationId: `listPlans${operationSuffix(root)}`,
         parameters: [
           merchantParameter(),
+          {
+            name: "active",
+            in: "query",
+            required: false,
+            description:
+              "Only plans with this active status: `true` for open plans, `false` for deactivated ones.",
+            schema: { type: "string", enum: ["true", "false"] },
+          },
+          {
+            name: "token",
+            in: "query",
+            required: false,
+            description: "Only plans for this token: `native` or a contract address.",
+            schema: { type: "string" },
+          },
           cursorParameter(),
           limitParameter(),
           {
@@ -306,7 +412,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             in: "query",
             required: false,
             description:
-              "`subscribers` ranks the plans by active mandates, most first, ties broken by plan id ascending. Absent: newest first.",
+              "`subscribers` ranks the plans by distinct active subscribers, most first, ties broken by plan id ascending. Absent: newest first.",
             schema: { type: "string", enum: ["subscribers"] },
           },
         ],
@@ -350,6 +456,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
           },
           "400": invalidRequest(),
           "404": notFound("plan_not_found", "plan"),
+          "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
         },
       },
     },
@@ -358,7 +465,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["plans"],
         summary: "Statistics for one plan",
         description:
-          "Active and total mandates, cancellations, the gross amount collected and the average number of settled charges per mandate.",
+          "Active and total mandates, cancellations, the gross amount collected, the average number of settled charges per mandate, and the average and median lifetime value per subscriber net of the protocol fee.",
         operationId: `getPlanStats${operationSuffix(root)}`,
         parameters: [idParameter()],
         responses: {
@@ -370,6 +477,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
           },
           "400": invalidRequest(),
           "404": notFound("plan_not_found", "plan"),
+          "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
         },
       },
     },
@@ -520,9 +628,15 @@ function apiPaths(root: string): Record<string, PathItemObject> {
       get: {
         tags: ["mandates"],
         summary: "A mandate's settlement history",
-        description: "The charges settled for this mandate, newest first.",
+        description:
+          "The charges settled for this mandate, newest first. `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
         operationId: `listMandateCharges${operationSuffix(root)}`,
-        parameters: [idParameter(), limitParameter()],
+        parameters: [
+          idParameter(),
+          limitParameter(),
+          dateBoundParameter("from", "Start of the range, inclusive. Unbounded when absent."),
+          dateBoundParameter("to", "End of the range, inclusive. Unbounded when absent."),
+        ],
         responses: {
           "200": {
             description: "The charges.",
@@ -543,12 +657,40 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/mandates/{id}/attempts")]: {
+      get: {
+        tags: ["mandates"],
+        summary: "The keeper's charge attempts for a mandate",
+        description:
+          "Every attempt the keeper made to charge this mandate in the last 90 days, newest first: when, how it ended, the error code, the transaction hash and the backoff that followed. `skipped` means the vault could not cover the charge, so nothing was submitted.",
+        operationId: `listChargeAttempts${operationSuffix(root)}`,
+        parameters: [idParameter(), limitParameter()],
+        responses: {
+          "200": {
+            description: "The attempts.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    attempts: { type: "array", items: { $ref: "#/components/schemas/ChargeAttempt" } },
+                  },
+                  required: ["attempts"],
+                },
+              },
+            },
+          },
+          "400": invalidRequest(),
+          "404": notFound("mandate_not_found", "mandate"),
+        },
+      },
+    },
     [p("/webhooks")]: {
       post: {
         tags: ["webhooks"],
         summary: "Register a webhook for charge events",
         description:
-          "Registers a URL to receive signed POSTs when one of the merchant's mandates charges. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries.",
+          "Registers a URL to receive signed POSTs when one of the merchant's mandates charges. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. A `charge.failing` or `charge.recovered` event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
         operationId: `registerWebhook${operationSuffix(root)}`,
         requestBody: {
           required: true,
@@ -575,7 +717,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["webhooks"],
         summary: "List a merchant's webhooks",
         description:
-          "The merchant's registered webhooks, newest first, including ones that gave up after failed deliveries. Secrets are never returned, only their last four characters. The caller proves control of the merchant address with an ed25519 signature over `payflow-webhook-list:v1:<merchant>:<timestamp>`.",
+          "The merchant's registered webhooks, newest first, including paused endpoints. Secrets are never returned, only their last four characters. Repeated delivery failures open a per-endpoint circuit for a cooldown; `pausedUntil` identifies the pause and `circuitState` reports open, half-open or closed. The caller proves control of the merchant address with an ed25519 signature over `payflow-webhook-list:v1:<merchant>:<timestamp>`.",
         operationId: `listWebhooks${operationSuffix(root)}`,
         parameters: [
           {
@@ -772,6 +914,37 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/auth/rotate")]: {
+      post: {
+        tags: ["auth"],
+        summary: "Rotate a refresh token for a new JWT",
+        description:
+          "Exchanges a refresh token for a new short-lived JWT and the next refresh token. The consumed refresh token is revoked, so a stolen refresh token can be used only once; its second use fails because its hash is already revoked. Only served when SEP10_SIGNING_KEY is set.",
+        operationId: `rotateAuthToken${operationSuffix(root)}`,
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  refresh_token: { type: "string", description: "The refresh token returned at sign-in or at the last rotation." },
+                },
+                required: ["refresh_token"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The new JWT and the next refresh token.",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/AuthToken" } } },
+          },
+          "400": invalidRequest(),
+          "401": errorResponse('The refresh token is unknown, revoked or expired (error.code = "unauthorized").'),
+        },
+      },
+    },
     [p("/due")]: {
       get: {
         tags: ["keeper"],
@@ -816,6 +989,68 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             },
           },
           "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/merchants/{address}/notification-preferences")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "Get a merchant's notification preferences",
+        description:
+          "Returns the event types that trigger the merchant's webhook deliveries. If no preference has been saved, every supported event is enabled. The caller proves control of the merchant account with an ed25519 signature over `payflow-notification-preferences:get:v1:<merchant>:<timestamp>`, or with a SEP-10 bearer token for that account.",
+        operationId: `getMerchantNotificationPreferences${operationSuffix(root)}`,
+        parameters: [
+          merchantAccountParameter(),
+          { name: "timestamp", in: "query", required: false, description: "Unix seconds; required without a SEP-10 bearer token.", schema: { type: "integer" } },
+          { name: "signature", in: "query", required: false, description: "Base64 ed25519 signature of the documented GET message; required without a SEP-10 bearer token.", schema: { type: "string" } },
+        ],
+        responses: {
+          "200": {
+            description: "The merchant's notification preferences.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/MerchantNotificationPreferences" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": errorResponse('The signature is invalid or expired, or the bearer token belongs to another account (error.code = "unauthorized").'),
+        },
+      },
+      put: {
+        tags: ["merchants"],
+        summary: "Set a merchant's notification preferences",
+        description:
+          "Replaces the event types that trigger the merchant's webhook deliveries. An empty list disables all event deliveries. Without a SEP-10 bearer token for this account, sign `payflow-notification-preferences:set:v1:<merchant>:<sorted comma-separated events>:<timestamp>` with the merchant's ed25519 key.",
+        operationId: `putMerchantNotificationPreferences${operationSuffix(root)}`,
+        parameters: [merchantAccountParameter()],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  events: {
+                    type: "array",
+                    items: { type: "string", enum: ["charged", "charge.failing", "charge.recovered"] },
+                    description: "Unique event names to enable; an empty array disables all notifications.",
+                  },
+                  timestamp: { type: "integer", description: "Unix seconds; required without a SEP-10 bearer token." },
+                  signature: { type: "string", description: "Base64 ed25519 signature of the documented SET message; required without a SEP-10 bearer token." },
+                },
+                required: ["events"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The saved notification preferences.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/MerchantNotificationPreferences" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": errorResponse('The signature is invalid or expired, or the bearer token belongs to another account (error.code = "unauthorized").'),
         },
       },
     },
@@ -891,6 +1126,25 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             description: "The churn report.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/MerchantChurn" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/merchants/{address}/cohorts")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's cohort retention",
+        description:
+          "Mandates grouped by the calendar bucket they started in, and for each cohort the share still active after 1, 2, 3... buckets: active means no cancellation, ending or completion before that bucket began. Starts and departures are bucketed by ledger close time. `limit` keeps the most recent cohorts (default 12, capped at 120); each cohort reports at most 120 periods.",
+        operationId: `getMerchantCohorts${operationSuffix(root)}`,
+        parameters: [addressParameter(), bucketParameter(), limitParameter()],
+        responses: {
+          "200": {
+            description: "The cohorts.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/MerchantCohorts" } },
             },
           },
           "400": invalidRequest(),
@@ -974,13 +1228,56 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "What the merchant's active mandates will bring in over the next N days, net of the protocol fee. Vault funding is not modelled.",
         operationId: `getMerchantForecast${operationSuffix(root)}`,
-        parameters: [addressParameter(), daysParameter()],
+        parameters: [
+          addressParameter(),
+          daysParameter(),
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description: "Start of the forecast window as a Unix timestamp in seconds. Defaults to now.",
+            schema: { type: "integer", minimum: 0 },
+          },
+        ],
         responses: {
           "200": {
             description: "The forecast.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/Forecast" } },
             },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/subscribers/{address}/charges.csv")]: {
+      get: {
+        tags: ["subscribers"],
+        summary: "Export a subscriber's payments as CSV",
+        description:
+          "Every settled charge paid by the subscriber, oldest first, as a CSV download (`Content-Disposition: attachment`). Columns: `date` (ledger close time, ISO 8601 UTC), `merchant`, `plan` (the mandate's plan id), `amount` (what the subscriber paid, the charge amount plus the fee), `fee` (the protocol's share) and `tx_hash`. Amounts are in token units with seven decimals. The range is half-open: a charge exactly at `to` is excluded.",
+        operationId: `exportSubscriberCharges${operationSuffix(root)}`,
+        parameters: [
+          addressParameter(),
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description: "Start of the range, in unix seconds. Unbounded when absent.",
+            schema: { type: "integer", minimum: 0 },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: false,
+            description: "End of the range (exclusive), in unix seconds. Unbounded when absent.",
+            schema: { type: "integer", minimum: 0 },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "The payments, one per row after a header row.",
+            content: { "text/csv": { schema: { type: "string" } } },
           },
           "400": invalidRequest(),
         },
@@ -1020,6 +1317,29 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             },
           },
           "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/subscribers/{address}/export")]: {
+      get: {
+        tags: ["subscribers"],
+        summary: "Export a subscriber's data",
+        description:
+          "Returns everything the backend holds about the subscriber — mandates, settled charges, keeper attempts, and total paid — as a JSON file download. Requires a valid SEP-10 JWT whose subject matches the `:address` path parameter.",
+        operationId: `getSubscriberExport${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description:
+              "The subscriber's full data export. The response carries `Content-Disposition: attachment; filename=\"payflow-export-{address}.json\"` so it saves directly in a browser.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/SubscriberExport" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": { description: "No valid SEP-10 bearer token supplied." },
+          "403": { description: "The token's subject does not match the requested address." },
         },
       },
     },
@@ -1164,7 +1484,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             content: { "text/event-stream": { schema: { type: "string" } } },
           },
           "400": invalidRequest(),
-          "503": errorResponse(
+          "503": transient503(
             'The concurrent stream cap was reached (error.code = "stream_limit").',
           ),
         },
@@ -1188,20 +1508,110 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/keys")]: {
+      post: {
+        tags: ["merchants"],
+        summary: "Create a merchant API key",
+        description:
+          "Issues a new scoped API key for the merchant. The raw key is returned this once and cannot be recovered; store it immediately. Requires a valid SEP-10 JWT whose subject matches the `:address` path parameter.",
+        operationId: `createMerchantApiKey${operationSuffix(root)}`,
+        parameters: [merchantAccountParameter()],
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: false,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  name: {
+                    type: "string",
+                    maxLength: 100,
+                    description: "A human-readable label for this key, e.g. 'CI deploy'.",
+                  },
+                  scopes: {
+                    type: "array",
+                    items: { type: "string", enum: ["read"] },
+                    description: "The operations the key permits. Defaults to [\"read\"].",
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "201": {
+            description: "The new key. The `key` field holds the raw secret — this is the only time it is returned.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ApiKeyCreate" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": unauthorizedProof(),
+          "403": errorResponse('The token subject does not match the requested merchant address (error.code = "forbidden").'),
+        },
+      },
+      get: {
+        tags: ["merchants"],
+        summary: "List a merchant's API keys",
+        description:
+          "All active (non-revoked) API keys for the merchant. Requires a valid SEP-10 JWT or an active API key with `read` scope for the merchant's address.",
+        operationId: `listMerchantApiKeys${operationSuffix(root)}`,
+        parameters: [merchantAccountParameter()],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The active keys.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ApiKeyList" } },
+            },
+          },
+          "401": unauthorizedProof(),
+          "403": errorResponse('The credential does not match the requested merchant address (error.code = "forbidden").'),
+        },
+      },
+    },
+    [p("/merchants/{address}/keys/{id}")]: {
+      delete: {
+        tags: ["merchants"],
+        summary: "Revoke a merchant API key",
+        description:
+          "Marks the key as revoked. It can no longer authenticate requests. Requires a valid SEP-10 JWT for the merchant's address.",
+        operationId: `revokeMerchantApiKey${operationSuffix(root)}`,
+        parameters: [
+          merchantAccountParameter(),
+          { name: "id", in: "path", required: true, description: "The key id.", schema: { type: "integer", minimum: 1 } },
+        ],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "204": { description: "The key was revoked." },
+          "401": unauthorizedProof(),
+          "403": errorResponse('The token subject does not match the requested merchant address (error.code = "forbidden").'),
+          "404": notFound("not_found", "API key"),
+        },
+      },
+    },
   };
 }
 
 /**
- * A suffix that keeps the operation ids unique across the networks.
+ * A suffix that keeps the operation ids unique across the networks and API
+ * versions.
  *
- * The same route is served under `/api/...` and under `/api/<network>/...`;
- * OpenAPI operation ids must be unique within a document.
+ * The same route is served under `/api/v1/...` and `/api/...`, and under
+ * `/api/v1/<network>/...` and `/api/<network>/...`; OpenAPI operation ids
+ * must be unique within a document. The unversioned paths keep the ids they
+ * had before versioning, and the versioned copies carry a `V1` suffix, so an
+ * existing generated client does not have to be regenerated.
  */
 function operationSuffix(root: string): string {
-  if (root === "/api") return "";
-  const name = root.split("/").filter(Boolean).pop() ?? "";
-  if (name === "") return "";
-  return `${name[0]!.toUpperCase()}${name.slice(1)}`;
+  const rest = root.split("/").filter(Boolean);
+  if (rest[0] === "api") rest.shift();
+  const versioned = rest[0] === "v1";
+  if (versioned) rest.shift();
+  const name = rest[0] ?? "";
+  const base = name === "" ? "" : `${name[0]!.toUpperCase()}${name.slice(1)}`;
+  return versioned ? `${base}V1` : base;
 }
 
 /** The paths that do not belong to the read API. */
@@ -1245,6 +1655,77 @@ function servicePaths(): Record<string, PathItemObject> {
         },
       },
     },
+    "/healthz": {
+      get: {
+        tags: ["service"],
+        summary: "Liveness",
+        description: "Always answers 200 while the process is running. Checks nothing else.",
+        operationId: "getHealthz",
+        responses: {
+          "200": {
+            description: "The process is up.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { status: { type: "string", enum: ["ok"] } },
+                  required: ["status"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/readyz": {
+      get: {
+        tags: ["service"],
+        summary: "Readiness: database and RPC reachable",
+        description:
+          "Answers 200 when the database and the Stellar RPC both answer, and 503 otherwise. Each dependency is reported in `checks`.",
+        operationId: "getReadyz",
+        responses: {
+          "200": {
+            description: "The database and RPC are reachable.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ready"] },
+                    checks: {
+                      type: "object",
+                      properties: { db: { type: "boolean" }, rpc: { type: "boolean" } },
+                      required: ["db", "rpc"],
+                    },
+                  },
+                  required: ["status", "checks"],
+                },
+              },
+            },
+          },
+          "503": {
+            description: "The database or RPC is not reachable.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["not_ready"] },
+                    checks: {
+                      type: "object",
+                      properties: { db: { type: "boolean" }, rpc: { type: "boolean" } },
+                      required: ["db", "rpc"],
+                    },
+                  },
+                  required: ["status", "checks"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
     "/health": {
       get: {
         tags: ["service"],
@@ -1257,6 +1738,36 @@ function servicePaths(): Record<string, PathItemObject> {
             description: "The service's state.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/Health" } },
+            },
+          },
+        },
+      },
+    },
+    "/sync": {
+      get: {
+        tags: ["service"],
+        summary: "Sync badge",
+        description:
+          "Returns the last ledger the indexer has committed (`indexer_ledger`), the latest ledger the network has closed (`chain_ledger`), their difference (`lag`), and whether the indexer is within the acceptable threshold of 120 ledgers (`in_sync`). Always 200; `chain_ledger` and `lag` are null when no indexer is attached.",
+        operationId: "getSync",
+        responses: {
+          "200": {
+            description: "The indexer's sync state.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    indexer_ledger: { type: "integer", description: "Last ledger the indexer has committed." },
+                    chain_ledger: { type: ["integer", "null"], description: "Latest ledger the network has closed; null when unavailable." },
+                    lag: { type: ["integer", "null"], description: "chain_ledger − indexer_ledger; null when chain_ledger is null." },
+                    in_sync: { type: "boolean", description: "True when lag is known and within 120 ledgers." },
+                    events_ledger: { type: "integer", description: "Last ledger the raw event stream reaches." },
+                    events_lag: { type: "integer", description: "Ledgers the projection trails the raw event stream by." },
+                  },
+                  required: ["indexer_ledger", "chain_ledger", "lag", "in_sync", "events_ledger", "events_lag"],
+                },
+              },
             },
           },
         },
@@ -1337,6 +1848,50 @@ function servicePaths(): Record<string, PathItemObject> {
         },
       },
     },
+    "/api/docs": {
+      get: {
+        tags: ["service"],
+        summary: "Human-readable API documentation",
+        description:
+          "A self-contained HTML page rendering this document with ReDoc. Its scripts are served by this process, so the page works without network access; the only CSP addition ReDoc needs is `worker-src 'self' blob:` for its search worker.",
+        operationId: "getDocs",
+        responses: {
+          "200": {
+            description: "The documentation page.",
+            content: { "text/html": { schema: { type: "string" } } },
+          },
+        },
+      },
+    },
+    "/api/docs/redoc.standalone.js": {
+      get: {
+        tags: ["service"],
+        summary: "The self-hosted ReDoc bundle",
+        description:
+          "ReDoc's standalone browser bundle, served from this process so `/api/docs` never reaches a third-party CDN.",
+        operationId: "getDocsRedocBundle",
+        responses: {
+          "200": {
+            description: "The ReDoc JavaScript bundle.",
+            content: { "text/javascript": { schema: { type: "string" } } },
+          },
+        },
+      },
+    },
+    "/api/docs/docs.js": {
+      get: {
+        tags: ["service"],
+        summary: "The documentation bootstrap",
+        description: "Points ReDoc at `/api/openapi.json`.",
+        operationId: "getDocsScript",
+        responses: {
+          "200": {
+            description: "The bootstrap JavaScript.",
+            content: { "text/javascript": { schema: { type: "string" } } },
+          },
+        },
+      },
+    },
     "/admin/reindex": {
       post: {
         tags: ["admin"],
@@ -1362,7 +1917,7 @@ function servicePaths(): Record<string, PathItemObject> {
             },
           },
           "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
-          "503": errorResponse("This process has no indexer to run."),
+          "503": transient503("This process has no indexer to run."),
           "500": errorResponse("The pass threw; the message is kept for the operator."),
         },
       },
@@ -1392,7 +1947,7 @@ function servicePaths(): Record<string, PathItemObject> {
             },
           },
           "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
-          "503": errorResponse("The keeper is not enabled."),
+          "503": transient503("The keeper is not enabled."),
           "500": errorResponse("The pass threw; the message is kept for the operator."),
         },
       },
@@ -1422,7 +1977,77 @@ function servicePaths(): Record<string, PathItemObject> {
             },
           },
           "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
-          "503": errorResponse("The keeper is not enabled."),
+          "503": transient503("The keeper is not enabled."),
+        },
+      },
+    },
+    "/admin/keeper/dry-run": {
+      get: {
+        tags: ["admin"],
+        summary: "List what the keeper would charge, without charging it",
+        description:
+          "Builds and simulates every due charge read-only and returns the intended charges as a list. Nothing is signed, submitted or recorded: no claim, no charge attempt, no backoff. Needs a bearer token, and is only present when ADMIN_TOKEN is set.",
+        operationId: "getKeeperDryRun",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The dry-run report.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ok"] },
+                    dry_run: {
+                      type: ["object", "null"],
+                      properties: {
+                        now: { type: "integer", description: "Unix seconds the report was built for." },
+                        chargeable: { type: "integer", description: "How many the pass would attempt to charge." },
+                        skipped: { type: "integer", description: "How many it would skip before submitting." },
+                        due: {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            properties: {
+                              mandateId: { type: "integer" },
+                              subscriber: { type: "string" },
+                              merchant: { type: "string" },
+                              planId: { type: "integer" },
+                              amount: amount(),
+                              nextCharge: { type: "integer", description: "Unix seconds." },
+                              balance: {
+                                ...amount(),
+                                type: ["string", "null"],
+                                description:
+                                  "Vault balance read, in the token's smallest unit; null when unreadable.",
+                              },
+                              shortfall: {
+                                ...amount(),
+                                type: ["string", "null"],
+                                description: "What the balance is missing, if short.",
+                              },
+                              outcome: {
+                                type: "string",
+                                enum: ["ready", "insufficient_balance", "would_fail", "unverified"],
+                              },
+                              error: { type: "string", description: "The simulation's refusal, when there is one." },
+                            },
+                            required: ["mandateId", "subscriber", "merchant", "planId", "amount", "nextCharge", "balance", "shortfall", "outcome"],
+                          },
+                        },
+                      },
+                      required: ["now", "due", "chargeable", "skipped"],
+                    },
+                  },
+                  required: ["status", "dry_run"],
+                },
+              },
+            },
+          },
+          "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
+          "403": errorResponse("The token is scoped to another operation."),
+          "503": transient503("The keeper is not enabled."),
+          "500": errorResponse("The simulation failed unexpectedly; the message is kept for the operator."),
         },
       },
     },
@@ -1452,7 +2077,7 @@ function servicePaths(): Record<string, PathItemObject> {
             },
           },
           "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
-          "503": errorResponse("This process has no indexer to pause."),
+          "503": transient503("This process has no indexer to pause."),
         },
       },
     },
@@ -1482,7 +2107,146 @@ function servicePaths(): Record<string, PathItemObject> {
             },
           },
           "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
-          "503": errorResponse("This process has no indexer to resume."),
+          "503": transient503("This process has no indexer to resume."),
+        },
+      },
+    },
+    "/admin/db/vacuum": {
+      post: {
+        tags: ["admin"],
+        summary: "VACUUM and ANALYZE the database",
+        description:
+          "Runs `VACUUM` followed by `PRAGMA optimize` (the SQLite equivalent of ANALYZE) against the database. `VACUUM` rewrites the file, reclaims free pages left by `DELETE` operations and rebuilds indexes; `PRAGMA optimize` refreshes the query-planner statistics for tables whose row counts have changed. The two operations run outside any transaction and can take seconds on a large database; the endpoint answers only after both finish. Only supported on the SQLite backend; a PostgreSQL instance answers 503. Needs a bearer token, and is only present when ADMIN_TOKEN is set.",
+        operationId: "postDbVacuum",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The maintenance ran.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ok"] },
+                    result: {
+                      type: "object",
+                      properties: {
+                        vacuumed: { type: "boolean", enum: [true] },
+                        optimized: { type: "boolean", enum: [true] },
+                      },
+                      required: ["vacuumed", "optimized"],
+                    },
+                  },
+                  required: ["status", "result"],
+                },
+              },
+            },
+          },
+          "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
+          "503": transient503("Database maintenance is not available on this instance (e.g. PostgreSQL backend)."),
+          "500": errorResponse("The maintenance operation threw; the message is kept for the operator."),
+        },
+      },
+    },
+    "/admin/data/prune": {
+      post: {
+        tags: ["admin"],
+        summary: "Prune old raw events and charge attempts",
+        description:
+          "Deletes raw contract events older than the configured retention window (`RAW_EVENT_RETENTION_DAYS`, falling back to `DATA_RETENTION_DAYS`, default 30 days) and charge-attempt logs older than `CHARGE_ATTEMPT_RETENTION_DAYS` (default 90 days). Pass `?days=N` to override the raw-event window for this call only; `days=0` keeps everything. Events not yet consumed by the projection are always kept, regardless of age. Needs a bearer token, and is only present when ADMIN_TOKEN is set.",
+        operationId: "postDataPrune",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: "days",
+            in: "query",
+            required: false,
+            description: "Override the raw-event retention window for this call only, in days. 0 keeps everything.",
+            schema: { type: "integer", minimum: 0 },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "The prune ran; the body reports how many rows were deleted.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ok"] },
+                    result: {
+                      type: "object",
+                      properties: {
+                        deleted: {
+                          type: "object",
+                          properties: {
+                            events: { type: "integer", description: "Raw contract events deleted." },
+                            chargeAttempts: { type: "integer", description: "Charge-attempt log rows deleted." },
+                          },
+                          required: ["events", "chargeAttempts"],
+                        },
+                      },
+                      required: ["deleted"],
+                    },
+                  },
+                  required: ["status", "result"],
+                },
+              },
+            },
+          },
+          "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
+          "503": transient503("The prune operation is not available on this instance."),
+          "500": errorResponse("The prune threw; the message is kept for the operator."),
+        },
+      },
+    },
+    "/admin/data/retention": {
+      get: {
+        tags: ["admin"],
+        summary: "Current raw-event retention policy",
+        description:
+          "Returns the configured retention windows (`rawEventRetentionDays`, `chargeAttemptRetentionDays`), when the last automatic prune ran, and the current count of raw events in the `events` table. Zero means indefinite retention. Needs a bearer token, and is only present when ADMIN_TOKEN is set.",
+        operationId: "getDataRetention",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The retention policy.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ok"] },
+                    result: {
+                      type: "object",
+                      properties: {
+                        rawEventRetentionDays: {
+                          type: "integer",
+                          description: "Days raw contract events are kept. 0 means indefinite.",
+                        },
+                        chargeAttemptRetentionDays: {
+                          type: "integer",
+                          description: "Days keeper charge-attempt rows are kept. 0 means indefinite.",
+                        },
+                        lastPrunedAt: {
+                          type: ["integer", "null"],
+                          description: "Unix seconds when the last automatic prune completed; null until the first prune.",
+                        },
+                        rawEventCount: {
+                          type: "integer",
+                          description: "Current number of raw events in the events table.",
+                        },
+                      },
+                      required: ["rawEventRetentionDays", "chargeAttemptRetentionDays", "lastPrunedAt", "rawEventCount"],
+                    },
+                  },
+                  required: ["status", "result"],
+                },
+              },
+            },
+          },
+          "401": errorResponse('The bearer token is missing or wrong (error.code = "unauthorized").'),
+          "503": transient503("The retention policy is not available on this instance."),
         },
       },
     },
@@ -1493,6 +2257,63 @@ function servicePaths(): Record<string, PathItemObject> {
 function componentSchemas(): Record<string, SchemaObject> {
   return {
     AmountString: amountSchema(),
+    NotificationEvent: {
+      type: "string",
+      enum: ["charged", "charge.failing", "charge.recovered"],
+      description: "An event type that can trigger a merchant webhook delivery.",
+    },
+    MerchantNotificationPreferences: {
+      type: "object",
+      description:
+        "The event types that trigger a merchant's webhook deliveries. When no preference has been saved, every supported event is enabled.",
+      properties: {
+        merchant: { type: "string", description: "The merchant's Stellar account address." },
+        events: {
+          type: "array",
+          items: { $ref: "#/components/schemas/NotificationEvent" },
+          description: "Unique event names enabled for delivery; an empty list disables all.",
+        },
+        updatedAt: {
+          type: ["integer", "null"],
+          description: "Unix seconds when saved; null when the default applies.",
+        },
+      },
+      required: ["merchant", "events", "updatedAt"],
+    },
+    ApiKey: {
+      type: "object",
+      description: "A per-merchant API key (the raw secret is never returned after creation).",
+      properties: {
+        id: { type: "integer" },
+        merchant: { type: "string", description: "The merchant's Stellar account address." },
+        keyPrefix: { type: "string", description: "First 12 characters of the key — enough to identify it, not enough to authenticate." },
+        name: { type: "string", description: "Human-readable label." },
+        scopes: { type: "array", items: { type: "string" }, description: "Operations this key permits." },
+        createdAt: { type: "integer", description: "Unix seconds." },
+        lastUsedAt: { type: ["integer", "null"], description: "Unix seconds of the last authenticated request; null if never used." },
+      },
+      required: ["id", "merchant", "keyPrefix", "name", "scopes", "createdAt", "lastUsedAt"],
+    },
+    ApiKeyCreate: {
+      allOf: [
+        { $ref: "#/components/schemas/ApiKey" },
+        {
+          type: "object",
+          properties: {
+            key: { type: "string", description: "The full raw API key. Store it now — it cannot be recovered later." },
+          },
+          required: ["key"],
+        },
+      ],
+    },
+    ApiKeyList: {
+      type: "object",
+      properties: {
+        merchant: { type: "string" },
+        keys: { type: "array", items: { $ref: "#/components/schemas/ApiKey" } },
+      },
+      required: ["merchant", "keys"],
+    },
     Error: {
       type: "object",
       description:
@@ -1547,6 +2368,11 @@ function componentSchemas(): Record<string, SchemaObject> {
             amount: amount(),
             period: { type: "integer", description: "The billing period in seconds." },
             active: { type: "integer", description: "1 when the plan is published, 0 when it is not." },
+            activeSubscribers: {
+              type: "integer",
+              description: "Distinct subscribers with at least one active mandate on this plan.",
+            },
+            open: { type: "boolean", description: "True while the plan accepts new subscribers (`active` is 1); false once it is closed." },
             ledger: { type: "integer" },
             merchantName: {
               type: ["string", "null"],
@@ -1554,7 +2380,7 @@ function componentSchemas(): Record<string, SchemaObject> {
                 "The merchant's self-declared display name (see `/merchants/{address}/profile`); not verified. Null when the merchant has not set a profile.",
             },
           },
-          required: ["id", "merchant", "name", "token", "amount", "period", "active", "ledger"],
+          required: ["id", "merchant", "name", "token", "amount", "period", "active", "activeSubscribers", "ledger"],
         },
       ],
     },
@@ -1727,6 +2553,16 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalCollected: amount(),
         totalCharges: { type: "integer" },
         averageChargesPerMandate: { type: "number" },
+        averageLtv: {
+          ...amount(),
+          description:
+            "Mean lifetime value per subscriber, net of the protocol fee: the sum of each subscriber's charge amounts on this plan, averaged over every subscriber with a mandate (one never charged counts as 0). Rounded down; \"0\" when the plan has no mandates.",
+        },
+        medianLtv: {
+          ...amount(),
+          description:
+            "Median lifetime value per subscriber, net of the protocol fee, over the same subscribers; with an even count, the mean of the middle two rounded down.",
+        },
       },
       required: [
         "planId",
@@ -1736,7 +2572,43 @@ function componentSchemas(): Record<string, SchemaObject> {
         "totalCollected",
         "totalCharges",
         "averageChargesPerMandate",
+        "averageLtv",
+        "medianLtv",
       ],
+    },
+    ChargeAttempt: {
+      type: "object",
+      properties: {
+        id: { type: "integer" },
+        mandateId: { type: "integer" },
+        attemptedAt: { type: "integer", description: "When the keeper made the attempt, in unix seconds." },
+        result: {
+          type: "string",
+          enum: ["settled", "failed", "skipped"],
+          description: "`skipped`: the vault could not cover the charge, so nothing was submitted.",
+        },
+        errorCode: {
+          type: ["string", "null"],
+          description:
+            "Why the attempt did not settle: an RPC status (`TRY_AGAIN_LATER`, `FAILED`, `NOT_FOUND`), a transaction result code (`txBadSeq`), a Soroban host error (`Error(Contract, #3)`), `INSUFFICIENT_BALANCE`, `CHARGE_MANY_SKIPPED` or `SUBMIT_FAILED`. Null when it settled.",
+        },
+        txHash: { type: ["string", "null"] },
+        shortfall: {
+          ...amount(),
+          description: "Only on a `skipped` attempt: what the vault was missing.",
+        },
+        failures: {
+          type: "integer",
+          description:
+            "The mandate's failure streak after this attempt: consecutive failures that are the mandate's own (a vault shortfall, a contract refusal). Network, sequence-number and keeper-signer failures leave it unchanged. 0 once a charge settles.",
+        },
+        retryAt: {
+          type: ["integer", "null"],
+          description:
+            "When the keeper tries again, in unix seconds; null after a settlement. Grows with `failures` up to the configured cap; one base delay away after a failure that left `failures` unchanged.",
+        },
+      },
+      required: ["id", "mandateId", "attemptedAt", "result", "errorCode", "txHash", "failures", "retryAt"],
     },
     TokenRevenue: {
       type: "object",
@@ -1767,8 +2639,13 @@ function componentSchemas(): Record<string, SchemaObject> {
         mandateCount: { type: "integer" },
         chargeCount: { type: "integer" },
         totalCollected: amount(),
+        ltv: {
+          ...amount(),
+          description:
+            "Lifetime value net of the protocol fee: what this subscriber has paid the merchant across their mandates.",
+        },
       },
-      required: ["subscriber", "mandateCount", "chargeCount", "totalCollected"],
+      required: ["subscriber", "mandateCount", "chargeCount", "totalCollected", "ltv"],
     },
     MerchantSubscribers: {
       type: "object",
@@ -1793,15 +2670,57 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["bucket", "started", "cancelled", "ended", "completed", "net"],
     },
+    /** The whole period's counts: a bucket's fields without its label. */
+    ChurnTotals: {
+      type: "object",
+      properties: {
+        started: { type: "integer" },
+        cancelled: { type: "integer" },
+        ended: { type: "integer" },
+        completed: { type: "integer" },
+        net: { type: "integer", description: "Started minus the departures." },
+      },
+      required: ["started", "cancelled", "ended", "completed", "net"],
+    },
     MerchantChurn: {
       type: "object",
       properties: {
         merchant: { type: "string", description: ADDRESS_DESCRIPTION },
         bucket: { type: "string", enum: ["day", "week", "month"] },
         buckets: { type: "array", items: { $ref: "#/components/schemas/ChurnBucket" } },
-        totals: { $ref: "#/components/schemas/ChurnBucket" },
+        totals: { $ref: "#/components/schemas/ChurnTotals" },
       },
       required: ["merchant", "bucket", "buckets", "totals"],
+    },
+    Cohort: {
+      type: "object",
+      properties: {
+        cohort: { type: "string", description: "The label of the bucket the mandates started in, in UTC." },
+        size: { type: "integer", description: "Mandates that started in the bucket." },
+        retention: {
+          type: "array",
+          description: "One entry per bucket that has begun since the cohort's, oldest first.",
+          items: {
+            type: "object",
+            properties: {
+              period: { type: "integer", minimum: 1, description: "Buckets after the cohort's own." },
+              active: { type: "integer", description: "Mandates with no departure before that bucket began." },
+              share: { type: "number", minimum: 0, maximum: 1, description: "`active` ÷ `size`." },
+            },
+            required: ["period", "active", "share"],
+          },
+        },
+      },
+      required: ["cohort", "size", "retention"],
+    },
+    MerchantCohorts: {
+      type: "object",
+      properties: {
+        merchant: { type: "string", description: ADDRESS_DESCRIPTION },
+        bucket: { type: "string", enum: ["day", "week", "month"] },
+        cohorts: { type: "array", items: { $ref: "#/components/schemas/Cohort" } },
+      },
+      required: ["merchant", "bucket", "cohorts"],
     },
     RevenueBucket: {
       type: "object",
@@ -1814,6 +2733,17 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["bucket", "gross", "fee", "net", "charges"],
     },
+    /** The whole period's money: a bucket's amounts without its label. */
+    RevenueTotals: {
+      type: "object",
+      properties: {
+        gross: amount(),
+        fee: amount(),
+        net: amount(),
+        charges: { type: "integer" },
+      },
+      required: ["gross", "fee", "net", "charges"],
+    },
     MerchantRevenue: {
       type: "object",
       properties: {
@@ -1822,7 +2752,7 @@ function componentSchemas(): Record<string, SchemaObject> {
         from: { type: ["integer", "null"], description: "Start of the range, in unix seconds." },
         to: { type: ["integer", "null"], description: "End of the range (exclusive), in unix seconds." },
         buckets: { type: "array", items: { $ref: "#/components/schemas/RevenueBucket" } },
-        totals: { $ref: "#/components/schemas/RevenueBucket" },
+        totals: { $ref: "#/components/schemas/RevenueTotals" },
       },
       required: ["merchant", "bucket", "from", "to", "buckets", "totals"],
     },
@@ -1848,6 +2778,19 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["subscriber", "mandates", "totalPaid"],
     },
+    SubscriberExport: {
+      type: "object",
+      description: "Full data export for a subscriber (GDPR-style).",
+      properties: {
+        subscriber: { type: "string", description: ADDRESS_DESCRIPTION },
+        exportedAt: { type: "string", format: "date-time", description: "When this export was generated." },
+        mandates: { type: "array", items: { $ref: "#/components/schemas/Mandate" } },
+        charges: { type: "array", items: { $ref: "#/components/schemas/Charge" } },
+        chargeAttempts: { type: "array", items: { $ref: "#/components/schemas/ChargeAttempt" } },
+        totalPaid: amount(),
+      },
+      required: ["subscriber", "exportedAt", "mandates", "charges", "chargeAttempts", "totalPaid"],
+    },
     UpcomingCharge: {
       type: "object",
       properties: {
@@ -1867,6 +2810,15 @@ function componentSchemas(): Record<string, SchemaObject> {
           type: "string",
           description:
             "HMAC key used to sign deliveries. When absent the service generates one and returns it once.",
+        },
+        events: {
+          type: "array",
+          minItems: 1,
+          maxItems: 3,
+          uniqueItems: true,
+          items: { $ref: "#/components/schemas/NotificationEvent" },
+          description:
+            "Event types this webhook receives. Omit it to receive every supported event; an empty list, an unknown name or a duplicate is rejected.",
         },
         signature: {
           type: "string",
@@ -1891,9 +2843,14 @@ function componentSchemas(): Record<string, SchemaObject> {
           type: "string",
           description: "HMAC key used to sign delivery requests; treat it as a secret.",
         },
+        events: {
+          type: "array",
+          items: { $ref: "#/components/schemas/NotificationEvent" },
+          description: "Event types this webhook receives.",
+        },
         active: { type: "boolean", description: "Whether deliveries are currently enabled." },
       },
-      required: ["id", "merchant", "url", "secret", "active"],
+      required: ["id", "merchant", "url", "secret", "events", "active"],
     },
     WebhookSummary: {
       type: "object",
@@ -1905,13 +2862,16 @@ function componentSchemas(): Record<string, SchemaObject> {
           type: "string",
           description: "The signing secret's last four characters; the secret itself is never returned again.",
         },
-        failed: { type: "boolean", description: "Deliveries gave up after repeated failures." },
+        failed: { type: "boolean", description: "The per-endpoint circuit is open or in its half-open cooldown state." },
         failures: { type: "integer" },
         lastAttempt: { type: ["integer", "null"], description: "Unix seconds of the last failed attempt." },
         lastStatus: { type: ["integer", "null"], description: "HTTP status of the last failed attempt." },
+        paused: { type: "boolean", description: "True while repeated failures have opened the endpoint circuit." },
+        pausedUntil: { type: ["integer", "null"], description: "Unix seconds when the cooldown ends; null outside the open state." },
+        circuitState: { type: "string", enum: ["open", "half-open", "closed"], description: "Current per-endpoint circuit state." },
         createdAt: { type: "integer", description: "Unix seconds." },
       },
-      required: ["id", "merchant", "url", "secretLast4", "failed", "failures", "lastAttempt", "lastStatus", "createdAt"],
+      required: ["id", "merchant", "url", "secretLast4", "failed", "failures", "lastAttempt", "lastStatus", "paused", "pausedUntil", "circuitState", "createdAt"],
     },
     WebhookDeleteRequest: {
       type: "object",
@@ -1947,7 +2907,10 @@ function componentSchemas(): Record<string, SchemaObject> {
         status: { type: "string", enum: ["delivered", "pending", "failed"] },
         statusCode: { type: ["integer", "null"], description: "The endpoint's HTTP status; null when no response arrived." },
         latencyMs: { type: "integer" },
-        error: { type: ["string", "null"] },
+        error: {
+          type: ["string", "null"],
+          description: "Sanitized failure category; never includes receiver response or transport text.",
+        },
         nextRetryAt: { type: ["integer", "null"], description: "Unix seconds of the scheduled retry, when `pending`." },
       },
       required: ["deliveryId", "status", "statusCode", "latencyMs", "error", "nextRetryAt"],
@@ -1965,7 +2928,10 @@ function componentSchemas(): Record<string, SchemaObject> {
           description: "The delivery's state after this attempt; `pending` means a retry is scheduled.",
         },
         statusCode: { type: ["integer", "null"] },
-        error: { type: ["string", "null"] },
+        error: {
+          type: ["string", "null"],
+          description: "Sanitized failure category; never includes receiver response or transport text.",
+        },
         nextRetryAt: { type: ["integer", "null"], description: "Unix seconds." },
         attemptedAt: { type: "integer", description: "Unix seconds." },
       },
@@ -1983,8 +2949,12 @@ function componentSchemas(): Record<string, SchemaObject> {
       type: "object",
       properties: {
         token: { type: "string", description: "A JWT to send as `Authorization: Bearer <token>` to merchant-only routes." },
+        refresh_token: {
+          type: "string",
+          description: "A refresh token, returned once: rotate it at `POST /api/auth/rotate` for a new JWT and the next refresh token.",
+        },
       },
-      required: ["token"],
+      required: ["token", "refresh_token"],
     },
     UpcomingCharges: {
       type: "object",
@@ -2091,12 +3061,21 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["bucket", "fee", "charges"],
     },
+    /** The whole period's fee revenue: a bucket's amounts without its label. */
+    ProtocolFeeTotals: {
+      type: "object",
+      properties: {
+        fee: amount(),
+        charges: { type: "integer" },
+      },
+      required: ["fee", "charges"],
+    },
     ProtocolFees: {
       type: "object",
       properties: {
         bucket: { type: "string", enum: ["day", "week", "month"] },
         buckets: { type: "array", items: { $ref: "#/components/schemas/ProtocolFeeBucket" } },
-        totals: { $ref: "#/components/schemas/ProtocolFeeBucket" },
+        totals: { $ref: "#/components/schemas/ProtocolFeeTotals" },
       },
       required: ["bucket", "buckets", "totals"],
     },
@@ -2176,8 +3155,15 @@ function componentSchemas(): Record<string, SchemaObject> {
       type: "object",
       properties: {
         passes: { type: "array", items: { $ref: "#/components/schemas/KeeperPass" } },
+        lastSuccessfulRunAt: {
+          type: ["integer", "null"],
+          description:
+            "Unix timestamp (seconds) when the keeper last completed a pass without throwing. " +
+            "Null until the first successful pass or when the keeper is not running. " +
+            "A watchdog can alert when this is null or further in the past than the configured interval (#258).",
+        },
       },
-      required: ["passes"],
+      required: ["passes", "lastSuccessfulRunAt"],
     },
     Health: {
       type: "object",
@@ -2197,6 +3183,8 @@ function componentSchemas(): Record<string, SchemaObject> {
             mismatchedEvents: { type: "integer" },
             reconciliations: { type: "integer" },
             corrections: { type: "integer" },
+            eventsLedger: { type: "integer" },
+            eventsLag: { type: "integer" },
           },
           required: ["cursor", "latestLedger", "lag", "paused"],
         },
@@ -2222,6 +3210,21 @@ function componentSchemas(): Record<string, SchemaObject> {
           description: "The state of every network, when the instance serves more than one.",
           additionalProperties: { $ref: "#/components/schemas/Health" },
         },
+        keeper: {
+          type: ["object", "null"],
+          description:
+            "Keeper staleness information. Present when the keeper is running in this process; " +
+            "null when the keeper is disabled or not attached (#258).",
+          properties: {
+            lastSuccessfulRunAt: {
+              type: ["integer", "null"],
+              description:
+                "Unix timestamp (seconds) when the keeper last completed a pass without throwing. " +
+                "Null until the first successful pass.",
+            },
+          },
+          required: ["lastSuccessfulRunAt"],
+        },
       },
       required: ["status", "network", "contracts"],
     },
@@ -2235,12 +3238,21 @@ function componentSchemas(): Record<string, SchemaObject> {
  * extra network the instance serves, the same paths under `/api/<name>/`.
  */
 export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
+  const service = servicePaths();
+  const legacyOpenApi = service[`${API_ALIAS}/openapi.json`];
   const paths: Record<string, PathItemObject> = {
-    ...servicePaths(),
-    ...apiPaths("/api"),
+    ...service,
+    // The document is served under both roots too, with a distinct operation
+    // id so the alias is visible to a generated client.
+    [`${API_V1}/openapi.json`]: {
+      get: { ...legacyOpenApi!.get!, operationId: "getOpenApiV1" },
+    },
+    ...apiPaths(API_V1),
+    ...apiPaths(API_ALIAS),
   };
   for (const network of options.networks) {
-    Object.assign(paths, apiPaths(`/api/${network}`));
+    Object.assign(paths, apiPaths(`${API_V1}/${network}`));
+    Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
 
   return {
@@ -2252,11 +3264,18 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
       description:
         "The API serves a projection of the Payflow contracts' events: plans, mandates, the charges settled against them and the vault balances behind them.\n\n" +
         "Every amount is a decimal string in the token's smallest unit (stroops for XLM), never a JSON number, so no precision is lost. Every non-2xx response uses the same envelope, `{ \"error\": { \"code\", \"message\", \"requestId\" } }`, where `code` is stable per condition.\n\n" +
-        "When the instance serves more than one network, the same paths are also reachable under `/api/<network>/...`.\n\n" +
+        "The API is versioned: `/api/v1/...` is the canonical surface and `/api/...` is an alias of it, answered by the same router from the same projection. A breaking change goes into the next version instead of altering `/api/v1`.\n\n" +
+        "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...` and `/api/<network>/...`.\n\n" +
         "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md).",
       license: { name: "Apache-2.0", identifier: "Apache-2.0" },
     },
-    servers: [{ url: "/", description: "This service." }],
+    servers: [
+      {
+        url: "/",
+        description:
+          "This service. API paths are absolute: /api/v1/... is the canonical versioned API and /api/... is an alias of it.",
+      },
+    ],
     tags: [
       { name: "plans", description: "Published plans." },
       { name: "mandates", description: "Subscriptions and their settlement history." },
@@ -2271,6 +3290,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
       { name: "service", description: "Health, readiness, metrics and this document." },
       { name: "admin", description: "Operator endpoints; they need a bearer token." },
       { name: "auth", description: "SEP-10 sign-in for merchant-only routes." },
+      { name: "apiKeys", description: "Per-merchant API keys for server-side access." },
     ],
     externalDocs: {
       url: API_CHANGELOG_URL,
@@ -2283,7 +3303,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
         bearerAuth: {
           type: "http",
           scheme: "bearer",
-          description: "The ADMIN_TOKEN, as `Authorization: Bearer <token>`.",
+          description: "A SEP-10 JWT from `/api/auth`, or a `pfk_` merchant API key, as `Authorization: Bearer <token>`.",
         },
       },
     },

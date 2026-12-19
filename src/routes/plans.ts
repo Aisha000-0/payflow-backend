@@ -1,5 +1,5 @@
 import { Router } from "express";
-import type { DatabaseSync } from "node:sqlite";
+import type { Storage } from "../lib/store/types.ts";
 import {
   getPlanById,
   getPlanStats,
@@ -16,6 +16,7 @@ import {
   idSchema,
   limitSchema,
   present,
+  queryOnly,
   validate,
 } from "./validate.ts";
 import { z } from "zod";
@@ -23,6 +24,12 @@ import type { PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
 
 /** The orders `GET /plans?sort=` accepts besides the default, newest first. */
 const planSortSchema = z.enum(["subscribers"]);
+
+/** `GET /plans?active=` accepts `true` or `false`. */
+const activeSchema = z.enum(["true", "false"]).transform((value) => value === "true");
+
+/** A token contract id filter: `native` or a C... contract address. */
+const tokenSchema = z.string().min(1, "must not be empty").max(128);
 
 /**
  * `GET /plans` and `GET /plans/:id`.
@@ -33,22 +40,23 @@ const planSortSchema = z.enum(["subscribers"]);
  * amount stays a string — the endpoint never fails just because RPC is down.
  * Each row also carries the merchant's self-declared display name, or `null`.
  */
-export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Router {
+export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
   const r = Router();
 
   /** Join the token metadata and the merchant's display name onto a page of plans. */
   const enrich = async (rows: PlanRow[]): Promise<PlanRow[]> => {
-    const names = merchantNamesByAddress(db, rows.map((row) => row.merchant));
+    const names = await merchantNamesByAddress(db, rows.map((row) => row.merchant));
     return Promise.all(
       rows.map(async (row) => ({
         ...row,
         ...(await tokenFields(tokens, row.token)),
+        open: row.active === 1,
         merchantName: names.get(row.merchant) ?? null,
       })),
     );
   };
 
-  r.get("/plans", async (req, res) => {
+  r.get("/plans", queryOnly("merchant", "q", "active", "token", "cursor", "limit", "sort"), async (req, res) => {
     const merchant = validate(
       req,
       res,
@@ -61,10 +69,14 @@ export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Rou
       req,
       res,
       "q",
-      z.string().optional(),
+      z.string().max(256, "must be at most 256 characters").optional(),
       present(req.query.q),
     );
     if (!q.ok) return;
+    const active = validate(req, res, "active", activeSchema.optional(), present(req.query.active));
+    if (!active.ok) return;
+    const token = validate(req, res, "token", tokenSchema.optional(), present(req.query.token));
+    if (!token.ok) return;
     const cursor = validate(
       req,
       res,
@@ -88,9 +100,11 @@ export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Rou
         ]);
         return;
       }
-      const rows = listPlansBySubscribers(db, {
+      const rows = await listPlansBySubscribers(db, {
         merchant: merchant.value,
         q: q.value,
+        active: active.value,
+        token: token.value,
         limit: limitOf(limit.value),
       });
       const body: PlanPage = { plans: await enrich(rows), nextCursor: null };
@@ -98,9 +112,11 @@ export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Rou
       return;
     }
 
-    const page = listPlans(db, {
+    const page = await listPlans(db, {
       merchant: merchant.value,
       q: q.value,
+      active: active.value,
+      token: token.value,
       cursor: cursor.value,
       limit: limitOf(limit.value),
     });
@@ -111,13 +127,17 @@ export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Rou
     res.json(body);
   });
 
-  r.get("/plans/:id", async (req, res) => {
+  r.get("/plans/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
 
-    const row = getPlanById(db, id.value);
+    const row = await getPlanById(db, id.value);
     if (!row) {
       sendApiError(res, req, 404, "plan_not_found");
+      return;
+    }
+    if (row.active !== 1) {
+      sendApiError(res, req, 410, "plan_gone");
       return;
     }
     const [plan] = await enrich([row]);
@@ -125,17 +145,23 @@ export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Rou
   });
 
   /** `GET /plans/:id/stats`: active and total mandates, cancellations, gross
-   * collected, and average charges per mandate. */
-  r.get("/plans/:id/stats", (req, res) => {
+   * collected, average charges per mandate, and the average and median
+   * lifetime value per subscriber net of fee. */
+  r.get("/plans/:id/stats", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const planId = id.value;
 
-    if (!getPlanById(db, planId)) {
+    const plan = await getPlanById(db, planId);
+    if (!plan) {
       sendApiError(res, req, 404, "plan_not_found");
       return;
     }
-    const stats = getPlanStats(db, planId);
+    if (plan.active !== 1) {
+      sendApiError(res, req, 410, "plan_gone");
+      return;
+    }
+    const stats = await getPlanStats(db, planId);
     const body: PlanStatsResponse = {
       planId,
       activeMandates: stats.activeMandates,
@@ -146,6 +172,8 @@ export function plansRouter(db: DatabaseSync, tokens: TokenMetadataService): Rou
       // A plan with no mandates has no average; report 0 rather than NaN.
       averageChargesPerMandate:
         stats.totalMandates === 0 ? 0 : stats.totalCharges / stats.totalMandates,
+      averageLtv: String(stats.averageLtv),
+      medianLtv: String(stats.medianLtv),
     };
     res.json(body);
   });
