@@ -255,8 +255,17 @@ export interface BatchMandatesResponse {
   errors: Record<string, BatchMandateError>;
 }
 
+export interface ChargeHistoryRow extends ChargeRow {
+  /** What the subscriber paid: `amount + fee`, token's smallest unit. */
+  gross_amount: string;
+  /** What the merchant kept: the charge `amount`, token's smallest unit. */
+  net_amount: string;
+}
+
 export interface ChargePage {
-  charges: ChargeRow[];
+  charges: ChargeHistoryRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface VaultBalance {
