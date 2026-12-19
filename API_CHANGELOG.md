@@ -60,6 +60,11 @@ release that ships them numbers them here.
 
 ### Added
 
+- `POST /api/mandates/batch` — look up up to 50 mandates in one request. The
+  body is `{ "ids": ["1", "2"] }`; the response is `{ "mandates": { "1": {...} },
+  "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.
+  More than 50 ids is `400` with `error.code = "too_many_ids"`; a malformed
+  body or id is `400` with `error.code = "invalid_ids"`.
 - `events` on webhook registration — `POST /api/webhooks` accepts an optional
   `events` array (`charged`, `charge.failing`, `charge.recovered`) so a
   webhook can subscribe to specific event types instead of every one (#271).

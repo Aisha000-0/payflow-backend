@@ -387,6 +387,20 @@ function publicMandate(row: MandateRow): MandateRow {
   return rest;
 }
 
+/**
+ * Look up a set of mandates by on-chain id in one query. Unknown ids are
+ * absent from the result; the caller maps them to per-id errors.
+ */
+export async function getMandatesByIds(db: Storage, ids: number[]): Promise<MandateRow[]> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return [];
+  const rows = await db.all<MandateRow>(
+    `SELECT * FROM mandates WHERE id IN (${unique.map(() => "?").join(",")})`,
+    unique,
+  );
+  return rows.map(publicMandate);
+}
+
 /** Look up a single mandate by on-chain id. */
 export async function getMandateById(
   db: Storage,

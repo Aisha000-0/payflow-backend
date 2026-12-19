@@ -586,6 +586,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
 | `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=` | Mandates |
 | `GET` | `/api/mandates/:id` | One mandate |
+| `POST` | `/api/mandates/batch` | Look up up to 50 mandate ids in one request; returns found mandates and per-id errors, keyed by id |
 | `GET` | `/api/mandates/:id/charges?from=&to=` | Settlement history, optionally bounded by ledger close time |
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |
 | `GET` | `/api/stream?merchant=&subscriber=` | Server-sent `charged`, `subscribed`, `cancelled` and `mandate_ended` events (25-second heartbeat) |
@@ -628,6 +629,16 @@ PUT message is
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100
 ids returns `400` with `error.code = "too_many_ids"` and a non-numeric id
 returns `400` with `error.code = "invalid_ids"`.
+
+`POST /api/mandates/batch` looks up up to 50 mandate ids in one request. The
+body is `{ "ids": ["1", "2"] }` (positive integer strings or integers); the
+response is `{ "mandates": { "1": { ... } }, "errors": { "999": { "code":
+"mandate_not_found", "message": "..." } } }`, keyed by decimal id. Repeated
+ids are de-duped. More than 50 ids returns `400` with `error.code =
+"too_many_ids"`; a malformed body or id returns `400` with `error.code =
+"invalid_ids"`. Like `/api/mandates`, it is a public read endpoint and needs no
+credentials. It is also served under `/api/v1/mandates/batch` and
+`/api/<network>/mandates/batch`.
 
 `/api/mandates/:id/charges` accepts `from` and `to`, either as unix seconds or
 as an ISO 8601 date/date-time (`2026-10-01` covers that whole UTC day). Both
@@ -1048,8 +1059,8 @@ the server's public key as `SIGNING_KEY` and the endpoint as
 | `plan_gone` | 410 | `GET /api/plans/:id` or `GET /api/plans/:id/stats` for a plan that was deactivated; a plan that never existed is `plan_not_found` (404). Plans in lists carry `open`, false once closed to new subscribers |
 | `mandate_not_found` | 404 | `GET /api/mandates/:id` or `GET /api/mandates/:id/charges` with no such mandate |
 | `profile_not_found` | 404 | `GET /api/merchants/:address/profile` for a merchant that has not set a profile |
-| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token |
-| `too_many_ids` | 400 | `?ids=` lists more than 100 ids |
+| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token, or a `POST /api/mandates/batch` body is malformed |
+| `too_many_ids` | 400 | `?ids=` lists more than 100 ids, or a `POST /api/mandates/batch` body lists more than 50 ids |
 | `invalid_request` | 400 | A query or path parameter is not valid; `error.details` says which |
 | `payload_too_large` | 413 | A JSON or SEP-10 form request body exceeds the 64 KB limit |
 | `invalid_token_id` | 400 | `GET /api/tokens/:id` with a malformed contract id |
