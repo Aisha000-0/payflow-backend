@@ -60,6 +60,14 @@ release that ships them numbers them here.
 
 ### Added
 
+- `POST /api/mandates/batch` — look up up to 50 mandates in one request. The
+  body is `{ "ids": ["1", "2"] }`; the response is `{ "mandates": { "1": {...} },
+  "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.
+  More than 50 ids is `400` with `error.code = "too_many_ids"`; a malformed
+  body or id is `400` with `error.code = "invalid_ids"`.
+
+### Added
+
 - `GET /api/openapi.json` — an OpenAPI 3.1 description of every route.
 - `GET /ready` — a readiness probe answering `503` while the projection trails
   the network by more than 120 ledgers. `/health` stays a liveness probe.

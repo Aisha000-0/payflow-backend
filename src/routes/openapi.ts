@@ -38,6 +38,7 @@ export interface SchemaObject {
   $ref?: string;
   minimum?: number;
   maximum?: number;
+  maxItems?: number;
   default?: unknown;
 }
 
@@ -422,6 +423,36 @@ function apiPaths(root: string): Record<string, PathItemObject> {
           },
           "400": errorResponse(
             'A malformed id list (error.code = "invalid_ids") or an invalid parameter (error.code = "invalid_request").',
+          ),
+        },
+      },
+    },
+    [p("/mandates/batch")]: {
+      post: {
+        tags: ["mandates"],
+        summary: "Batch mandate lookup",
+        description:
+          "Look up up to 50 mandates by id in one request, avoiding N+1 round trips. The body is `{ \"ids\": [\"1\", \"2\"] }`. Ids that exist are returned in `mandates`, keyed by their decimal id; ids that do not exist get an entry in `errors`, keyed by the same id. More than 50 ids is refused with `400` and `error.code = \"too_many_ids\"`.",
+        operationId: `batchMandates${operationSuffix(root)}`,
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/BatchMandateRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The found mandates and the per-id errors.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/BatchMandatesResponse" },
+              },
+            },
+          },
+          "400": errorResponse(
+            'More than 50 ids (error.code = "too_many_ids"), or a malformed body or id (error.code = "invalid_ids").',
           ),
         },
       },
@@ -1581,6 +1612,42 @@ function componentSchemas(): Record<string, SchemaObject> {
           ],
         },
       ],
+    },
+    BatchMandateRequest: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          description: "Up to 50 mandate ids, each a positive integer string (or integer).",
+          maxItems: 50,
+          items: { type: "string", pattern: "^[0-9]+$" },
+        },
+      },
+      required: ["ids"],
+    },
+    BatchMandateError: {
+      type: "object",
+      properties: {
+        code: { type: "string", example: "mandate_not_found" },
+        message: { type: "string" },
+      },
+      required: ["code", "message"],
+    },
+    BatchMandatesResponse: {
+      type: "object",
+      properties: {
+        mandates: {
+          type: "object",
+          description: "Found mandates, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/Mandate" },
+        },
+        errors: {
+          type: "object",
+          description: "Ids that do not exist, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/BatchMandateError" },
+        },
+      },
+      required: ["mandates", "errors"],
     },
     Charge: {
       type: "object",

@@ -184,6 +184,23 @@ export interface MandatePage {
   nextCursor: string | null;
 }
 
+/** A per-id error in a batch mandate lookup. */
+export interface BatchMandateError {
+  /** Stable error code; `mandate_not_found` when no mandate has that id. */
+  code: string;
+  message: string;
+}
+
+/**
+ * `POST /api/mandates/batch`: a map of id -> mandate object for the ids that
+ * exist, plus an error object per id that does not. Keys are the decimal id
+ * strings.
+ */
+export interface BatchMandatesResponse {
+  mandates: Record<string, MandateRow>;
+  errors: Record<string, BatchMandateError>;
+}
+
 export interface ChargePage {
   charges: ChargeRow[];
 }

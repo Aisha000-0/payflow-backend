@@ -13,6 +13,7 @@
  * ```
  */
 import type {
+  BatchMandatesResponse,
   ChargePage,
   ChurnBucketSize,
   DuePage,
@@ -39,6 +40,8 @@ import type {
 // src/routes/types.ts serves the handlers, this client and every consumer.
 export type {
   ApiErrorResponse,
+  BatchMandateError,
+  BatchMandatesResponse,
   ChargePage,
   ChargeRow,
   ChurnBucket,
@@ -152,6 +155,27 @@ export class PayflowClient {
     return body as T;
   }
 
+  private async post<T>(path: string, payload: unknown): Promise<T> {
+    const res = await this.fetchImpl(this.baseUrl + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    let body: unknown = null;
+    if (text) {
+      try {
+        body = JSON.parse(text) as unknown;
+      } catch {
+        body = text;
+      }
+    }
+    if (!res.ok) {
+      throw new PayflowApiError(res.status, body);
+    }
+    return body as T;
+  }
+
   health(): Promise<HealthResponse> {
     return this.get<HealthResponse>("/health");
   }
@@ -170,6 +194,11 @@ export class PayflowClient {
 
   mandates(query: MandatesQuery = {}): Promise<MandatePage> {
     return this.get<MandatePage>("/api/mandates", query);
+  }
+
+  /** Look up up to 50 mandates in one request; missing ids carry a per-id error. */
+  batchMandates(ids: (number | string)[]): Promise<BatchMandatesResponse> {
+    return this.post<BatchMandatesResponse>("/api/mandates/batch", { ids });
   }
 
   mandate(id: number): Promise<MandateRow> {

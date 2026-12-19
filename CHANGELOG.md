@@ -7,6 +7,10 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Batch mandate status lookup (#453).** `POST /api/mandates/batch` takes up to
+  50 ids in one request and returns a map of id to mandate object, with a
+  per-id error for ids that do not exist; more than 50 ids is
+  `400 too_many_ids`. Documented in the OpenAPI spec.
 - **Protocol fee revenue over time (#149).** `GET /api/protocol/fees` sums
   charge fees per `day`, `week` or `month` bucket of ledger close time,
   reading only the requested window through a covering index on
