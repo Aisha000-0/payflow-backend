@@ -189,6 +189,7 @@ written through the same code, so it cannot drift from what the service does.
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
 | `reindex` | Rebuild the projection from a ledger |
+| `export --merchant <address>` | One merchant's profile, plans, mandates, charges and churn log as a single JSON document on stdout, streamed in pages; carries `schema` and `schemaVersion` |
 
 Every command has its own help:
 
@@ -587,7 +588,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
 | `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
 | `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
-| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=` | Mandates |
+| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
 | `GET` | `/api/mandates/:id` | One mandate |
 | `POST` | `/api/mandates/batch` | Look up up to 50 mandate ids in one request; returns found mandates and per-id errors, keyed by id |
 | `GET` | `/api/mandates/:id/charges?from=&to=` | Settlement history, optionally bounded by ledger close time |

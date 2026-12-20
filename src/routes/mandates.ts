@@ -14,12 +14,11 @@ import {
   planTokensByIds,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeChargeCursor, encodeCursor, limitOf, tokenFields } from "./helpers.ts";
+import { encodeChargeCursor, limitOf, nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
   chargeCursorSchema,
-  cursorSchema,
   dateBoundSchema,
   idSchema,
   limitSchema,
@@ -77,7 +76,7 @@ function parseIds(raw: unknown): { ids: number[]; tooMany: boolean } | null {
 export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Router {
   const r = Router();
 
-  r.get("/mandates", queryOnly("ids", "subscriber", "merchant", "status", "cursor", "limit"), async (req, res) => {
+  r.get("/mandates", queryOnly("ids", "subscriber", "merchant", "status", "cursor", "limit"), withPagination(async (req, res, paging) => {
     const { ids } = req.query;
     let parsedIds: number[] | undefined;
     if (ids !== undefined) {
@@ -116,24 +115,13 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       present(req.query.status),
     );
     if (!status.ok) return;
-    const cursor = validate(
-      req,
-      res,
-      "cursor",
-      cursorSchema.optional(),
-      present(req.query.cursor),
-    );
-    if (!cursor.ok) return;
-    const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
-    if (!limit.ok) return;
-
     const page = await listMandates(db, {
       ids: parsedIds,
       subscriber: subscriber.value,
       merchant: merchant.value,
       status: status.value,
-      cursor: cursor.value,
-      limit: limitOf(limit.value),
+      cursor: paging.cursor,
+      limit: paging.limit,
     });
     // A mandate carries no token of its own; it inherits its plan's, batched
     // into one read per page (see lib/queries.ts).
@@ -146,10 +134,10 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     );
     const body: MandatePage = {
       mandates,
-      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
+      nextCursor: nextCursorOf(page.nextCursorId),
     };
     res.json(body);
-  });
+  }));
 
   /**
    * `POST /mandates/batch`: look up up to 50 mandates in one request.
